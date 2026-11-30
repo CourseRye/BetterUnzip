@@ -56,14 +56,31 @@ jobs:
           if (-not $second.WaitForExit(10000)) { throw "第二个实例没有退出" }
           Start-Sleep -Seconds 5
 
-          # 截图
+          # 截图：只截程序窗口，编码后输出到日志，方便在无法下载产物的环境中查看
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          public static class Win { [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); }
+          "@
+          $p.Refresh()
+          $h = $p.MainWindowHandle
+          [Win]::SetForegroundWindow($h) | Out-Null
+          Start-Sleep -Seconds 1
+          $r = New-Object Win+RECT
+          [Win]::GetWindowRect($h, [ref]$r) | Out-Null
+          $w = $r.R - $r.L; $hh = $r.B - $r.T
+          "窗口大小 $w x $hh"
+          $bmp = New-Object System.Drawing.Bitmap $w, $hh
           $g = [System.Drawing.Graphics]::FromImage($bmp)
-          $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
           New-Item -ItemType Directory -Force -Path "artifacts/screens" | Out-Null
-          $bmp.Save("artifacts/screens/home.png")
+          $bmp.Save("artifacts/screens/home.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("artifacts/screens/home.png"))
+          "SCREENSHOT-BEGIN"
+          for ($i = 0; $i -lt $b64.Length; $i += 4000) { "SCR:" + $b64.Substring($i, [Math]::Min(4000, $b64.Length - $i)) }
+          "SCREENSHOT-END"
 
           Stop-Process -Id $p.Id -Force
           Start-Sleep -Seconds 1
