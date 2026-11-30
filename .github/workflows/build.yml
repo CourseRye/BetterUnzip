@@ -67,20 +67,39 @@ jobs:
           $p.Refresh()
           $h = $p.MainWindowHandle
           [Win]::SetForegroundWindow($h) | Out-Null
+          # 先打开导航面板展开文字，便于自动化定位
+
           Start-Sleep -Seconds 1
           $r = New-Object Win+RECT
           [Win]::GetWindowRect($h, [ref]$r) | Out-Null
           $w = $r.R - $r.L; $hh = $r.B - $r.T
           "窗口大小 $w x $hh"
-          $bmp = New-Object System.Drawing.Bitmap $w, $hh
-          $g = [System.Drawing.Graphics]::FromImage($bmp)
-          $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
           New-Item -ItemType Directory -Force -Path "artifacts/screens" | Out-Null
-          $bmp.Save("artifacts/screens/home.png", [System.Drawing.Imaging.ImageFormat]::Png)
-          $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("artifacts/screens/home.png"))
-          "SCREENSHOT-BEGIN"
-          for ($i = 0; $i -lt $b64.Length; $i += 4000) { "SCR:" + $b64.Substring($i, [Math]::Min(4000, $b64.Length - $i)) }
-          "SCREENSHOT-END"
+          function Shot($name) {
+            Start-Sleep -Milliseconds 1500
+            $bmp = New-Object System.Drawing.Bitmap $w, $hh
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+            $bmp.Save("artifacts/screens/$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("artifacts/screens/$name.png"))
+            "SCREENSHOT-BEGIN $name"
+            for ($i = 0; $i -lt $b64.Length; $i += 4000) { "SCR-${name}:" + $b64.Substring($i, [Math]::Min(4000, $b64.Length - $i)) }
+            "SCREENSHOT-END $name"
+          }
+          # 用 UI 自动化切换页面
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+          function Nav($label) {
+            $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $label)
+            $item = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+            if ($null -eq $item) { "找不到导航项 $label"; return }
+            $pattern = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+            $pattern.Select()
+          }
+          Shot "home"
+          Nav "设置"; Shot "settings"
+          Nav "密码"; Shot "password"
+          Nav "历史"; Shot "history"
 
           Stop-Process -Id $p.Id -Force
           Start-Sleep -Seconds 1

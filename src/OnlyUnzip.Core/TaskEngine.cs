@@ -17,7 +17,8 @@ public sealed class RunSummary
 
     public override string ToString()
     {
-        var detail = string.Join("，", ByResult.Select(kv => $"{kv.Key} {kv.Value}"));
+        // 只列出失败的具体原因，成功和跳过已经在前面统计
+        var detail = string.Join("，", ByResult.Where(kv => kv.Key is not ("成功" or "跳过")).Select(kv => $"{kv.Key} {kv.Value}"));
         return $"成功 {Success}，失败 {Fail}，跳过 {Skip}" + (detail.Length > 0 ? $"（{detail}）" : string.Empty);
     }
 }

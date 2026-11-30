@@ -18,12 +18,20 @@
                 <ToggleButton x:Name="TestModeButton" Content="测试密码" Click="Mode_Click" Tag="test" />
                 <ToggleButton x:Name="ExtractModeButton" Content="解压" Click="Mode_Click" Tag="extract" />
             </StackPanel>
-            <StackPanel Orientation="Horizontal" Spacing="4">
-                <CheckBox x:Name="UnknownBox" Content="处理未知格式" MinWidth="0" Margin="0,0,12,0" Click="Quick_Click" />
-                <CheckBox x:Name="RecursiveBox" Content="递归解压" MinWidth="0" Margin="0,0,12,0" Click="Quick_Click" />
-                <CheckBox x:Name="DeleteBox" Content="成功后删除源文件" MinWidth="0" Margin="0,0,12,0" Click="Quick_Click" />
-                <CheckBox x:Name="TopBox" Content="置顶" MinWidth="0" Click="Quick_Click" />
-            </StackPanel>
+            <Grid ColumnSpacing="12" RowSpacing="0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <CheckBox x:Name="UnknownBox" Content="处理未知格式" MinWidth="0" Click="Quick_Click" />
+                <CheckBox x:Name="RecursiveBox" Grid.Column="1" Content="递归解压" MinWidth="0" Click="Quick_Click" />
+                <CheckBox x:Name="DeleteBox" Grid.Row="1" Content="成功后删除源文件" MinWidth="0" Click="Quick_Click" />
+                <CheckBox x:Name="TopBox" Grid.Row="1" Grid.Column="1" Content="窗口置顶" MinWidth="0" Click="Quick_Click" />
+            </Grid>
         </StackPanel>
 
         <!-- 拖放区，任务进行中切换为进度面板 -->
