@@ -1,0 +1,25 @@
+using Microsoft.UI.Dispatching;
+using OnlyUnzip.Core;
+
+namespace OnlyUnzip.App;
+
+public static class Program
+{
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        WinRT.ComWrappersSupport.InitializeComWrappers();
+        var paths = SingleInstance.NormalizeArgs(args, Environment.CurrentDirectory);
+        // 已有实例在运行时，把拖到 exe 上的文件转给它，然后直接退出
+        var instance = SingleInstance.TryStart(Constants.AppName, paths);
+        if (instance is null) return;
+
+        Microsoft.UI.Xaml.Application.Start(_ =>
+        {
+            var context = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
+            SynchronizationContext.SetSynchronizationContext(context);
+            _ = new App(instance, paths);
+        });
+        instance.Dispose();
+    }
+}

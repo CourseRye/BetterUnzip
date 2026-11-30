@@ -1,0 +1,62 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: 核心测试
+        shell: pwsh
+        run: dotnet run --project tests/OnlyUnzip.Core.Tests -c Release -- "$pwd\7-Zip\7z.exe"
+
+      - name: 编译界面
+        shell: pwsh
+        run: dotnet publish src/OnlyUnzip.App/OnlyUnzip.App.csproj -c Release -r win-x64 -p:Platform=x64 -o artifacts/OnlyUnzip
+
+      - name: 检查产物
+        shell: pwsh
+        run: |
+          foreach ($f in @("OnlyUnzip.exe", "7-Zip\7z.exe", "7-Zip\7z.dll", "Assets\app.ico")) {
+            if (-not (Test-Path "artifacts/OnlyUnzip/$f")) { throw "缺少 $f" }
+          }
+          Get-ChildItem artifacts/OnlyUnzip | Measure-Object -Property Length -Sum | ForEach-Object { "共 $($_.Count) 个文件，$([math]::Round($_.Sum / 1MB, 1)) MB" }
+
+      - name: 启动冒烟测试
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "artifacts/OnlyUnzip/OnlyUnzip.exe" -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { throw "程序启动后立即退出，退出码 $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+          if (Test-Path "artifacts/OnlyUnzip/data/error.log") { Get-Content "artifacts/OnlyUnzip/data/error.log"; throw "启动时记录了错误" }
+          Remove-Item -Recurse -Force "artifacts/OnlyUnzip/data" -ErrorAction SilentlyContinue
+
+      - name: 打包
+        shell: pwsh
+        run: Compress-Archive -Path artifacts/OnlyUnzip/* -DestinationPath artifacts/OnlyUnzip-win-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OnlyUnzip-win-x64
+          path: artifacts/OnlyUnzip/
+
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/OnlyUnzip-win-x64.zip

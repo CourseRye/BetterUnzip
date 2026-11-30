@@ -10,6 +10,10 @@ public sealed class PasswordEntry
     public DateTime AddTime { get; set; } = DateTime.Now;
     public DateTime LastUseTime { get; set; } = DateTime.Now;
     public int UseCount { get; set; }
+
+    /// <summary>界面显示用。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string LastUseText => LastUseTime.ToString("yyyy-MM-dd");
 }
 
 /// <summary>
