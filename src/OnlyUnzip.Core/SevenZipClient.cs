@@ -219,11 +219,16 @@ public sealed class SevenZipClient
     {
         var usesStdin = password is not null && NeedsStdinPassword(password);
         var finalArgs = new List<string>(args);
-        if (password is not null)
+        // 密码参数必须放在 -- 之前。走标准输入时：
+        // 解压、测试、列表命令不能带 -p，7-Zip 遇到加密内容时会自己从标准输入读取密码；
+        // 带一个空的 -p 会被当成“密码为空”。只有压缩命令需要空的 -p 才会提示输入。
+        string? passwordSwitch = password is null ? null
+            : !usesStdin ? "-p" + password
+            : finalArgs.Count > 0 && finalArgs[0] == "a" ? "-p" : null;
+        if (passwordSwitch is not null)
         {
-            // 密码参数必须放在 -- 之前；只写 -p 不带值时，7-Zip 会从标准输入读取密码
             var sep = finalArgs.IndexOf("--");
-            finalArgs.Insert(sep < 0 ? finalArgs.Count : sep, usesStdin ? "-p" : "-p" + password);
+            finalArgs.Insert(sep < 0 ? finalArgs.Count : sep, passwordSwitch);
         }
 
         var psi = new ProcessStartInfo(ExePath)
@@ -249,9 +254,9 @@ public sealed class SevenZipClient
         {
             if (usesStdin)
             {
-                // 压缩命令会要求再输入一次确认，所以写两遍；解压和测试只读取第一行
-                await process.StandardInput.WriteLineAsync(password).ConfigureAwait(false);
-                await process.StandardInput.WriteLineAsync(password).ConfigureAwait(false);
+                // 只用 \n 换行，避免 \r 被当成密码的一部分；
+                // 压缩命令会要求再输入一次确认，所以写两遍，解压和测试只读取第一行
+                await process.StandardInput.WriteAsync(password + "\n" + password + "\n").ConfigureAwait(false);
             }
             process.StandardInput.Close();
         }
