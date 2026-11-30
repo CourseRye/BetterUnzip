@@ -136,6 +136,8 @@ jobs:
         run: |
           [xml]$x = Get-Content src/OnlyUnzip.App/OnlyUnzip.App.csproj
           $v = @($x.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ })[0]
+          if (-not $v) { throw "没有读到版本号" }
+          "版本号 $v"
           "version=$v" >> $env:GITHUB_OUTPUT
 
       # 推送到 main 或推送 v 开头的标签时发布；同一版本号重复发布会更新已有的 Release
