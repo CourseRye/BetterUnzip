@@ -135,3 +135,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/OnlyUnzip-win-x64.zip
+          name: OnlyUnzip ${{ github.ref_name }}
+          body: |
+            下载 OnlyUnzip-win-x64.zip，解压后直接运行 OnlyUnzip.exe，不需要安装，已自带 7-Zip 和运行库。
+
+            1. 从旧版升级：把新版解压到旧版的程序目录中，首次启动会自动导入设置、密码本和历史记录。
+            2. 程序数据保存在程序目录的 data 文件夹中。
+            3. 功能说明见仓库首页的 README。
