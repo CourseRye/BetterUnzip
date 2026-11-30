@@ -36,15 +36,51 @@ jobs:
           }
           Get-ChildItem artifacts/OnlyUnzip | Measure-Object -Property Length -Sum | ForEach-Object { "共 $($_.Count) 个文件，$([math]::Round($_.Sum / 1MB, 1)) MB" }
 
-      - name: 启动冒烟测试
+      - name: 启动与端到端测试
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath "artifacts/OnlyUnzip/OnlyUnzip.exe" -PassThru
+          $app = Resolve-Path "artifacts/OnlyUnzip"
+          $work = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/e2e"
+          Copy-Item "test-assets/解压密码123 从文件名中读取密码.7z" "$work/a.7z"
+          Copy-Item "test-assets/测试模式 将密码写入文件名（无密码）.zip" "$work/b.zip"
+          # 预置设置：开启从文件名读取密码无法用于 a.7z，因此直接放入密码本
+          New-Item -ItemType Directory -Force -Path "$app/data" | Out-Null
+          '[{"Password":"123","UseCount":0}]' | Set-Content -Encoding utf8 "$app/data/passwords.json"
+
+          $p = Start-Process -FilePath "$app/OnlyUnzip.exe" -ArgumentList "`"$work/a.7z`"" -PassThru
           Start-Sleep -Seconds 8
           if ($p.HasExited) { throw "程序启动后立即退出，退出码 $($p.ExitCode)" }
+
+          # 第二个实例：应把参数转交给第一个实例后立即退出
+          $second = Start-Process -FilePath "$app/OnlyUnzip.exe" -ArgumentList "`"$work/b.zip`"" -PassThru
+          if (-not $second.WaitForExit(10000)) { throw "第二个实例没有退出" }
+          Start-Sleep -Seconds 5
+
+          # 截图
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          New-Item -ItemType Directory -Force -Path "artifacts/screens" | Out-Null
+          $bmp.Save("artifacts/screens/home.png")
+
           Stop-Process -Id $p.Id -Force
-          if (Test-Path "artifacts/OnlyUnzip/data/error.log") { Get-Content "artifacts/OnlyUnzip/data/error.log"; throw "启动时记录了错误" }
-          Remove-Item -Recurse -Force "artifacts/OnlyUnzip/data" -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
+          if (Test-Path "$app/data/error.log") { Get-Content "$app/data/error.log"; throw "运行时记录了错误" }
+          $lines = Get-ChildItem "$app/data/history/*.jsonl" | Get-Content
+          $lines
+          if ($lines.Count -lt 2) { throw "历史记录应有 2 条，实际 $($lines.Count)" }
+          if (-not ($lines -match '"Password":"123"')) { throw "a.7z 应找到密码 123" }
+          if (-not ($lines -match 'b.zip')) { throw "第二个实例转交的 b.zip 没有被处理" }
+          Remove-Item -Recurse -Force "$app/data"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: artifacts/screens/
+          if-no-files-found: ignore
 
       - name: 打包
         shell: pwsh
