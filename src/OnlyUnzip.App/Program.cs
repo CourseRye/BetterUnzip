@@ -14,7 +14,7 @@ public static class Program
         var instance = SingleInstance.TryStart(Constants.AppName, paths);
         if (instance is null) return;
 
-        Microsoft.UI.Xaml.Application.Start(_ =>
+        Microsoft.UI.Xaml.Application.Start(p =>
         {
             var context = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
             SynchronizationContext.SetSynchronizationContext(context);
