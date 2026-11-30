@@ -1,0 +1,158 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: 核心测试
+        shell: pwsh
+        run: dotnet run --project tests/OnlyUnzip.Core.Tests -c Release -- "$pwd\7-Zip\7z.exe"
+
+      - name: 编译界面
+        shell: pwsh
+        run: dotnet publish src/OnlyUnzip.App/OnlyUnzip.App.csproj -c Release -r win-x64 -p:Platform=x64 -o artifacts/OnlyUnzip
+
+      - name: 检查产物
+        shell: pwsh
+        run: |
+          foreach ($f in @("OnlyUnzip.exe", "7-Zip\7z.exe", "7-Zip\7z.dll", "Assets\app.ico")) {
+            if (-not (Test-Path "artifacts/OnlyUnzip/$f")) { throw "缺少 $f" }
+          }
+          Get-ChildItem artifacts/OnlyUnzip | Measure-Object -Property Length -Sum | ForEach-Object { "共 $($_.Count) 个文件，$([math]::Round($_.Sum / 1MB, 1)) MB" }
+
+      - name: 启动与端到端测试
+        shell: pwsh
+        run: |
+          $app = Resolve-Path "artifacts/OnlyUnzip"
+          $work = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/e2e"
+          Copy-Item "test-assets/解压密码123 从文件名中读取密码.7z" "$work/a.7z"
+          Copy-Item "test-assets/测试模式 将密码写入文件名（无密码）.zip" "$work/b.zip"
+          # 一个损坏的压缩包，用来检查失败统计和“重试失败”按钮
+          [IO.File]::WriteAllBytes("$work/bad.7z", [byte[]](0x37,0x7A,0xBC,0xAF,0x27,0x1C,0,4,1,2,3,4,5,6,7,8,9))
+          # 预置设置：开启从文件名读取密码无法用于 a.7z，因此直接放入密码本
+          New-Item -ItemType Directory -Force -Path "$app/data" | Out-Null
+          '[{"Password":"123","UseCount":0}]' | Set-Content -Encoding utf8 "$app/data/passwords.json"
+
+          $p = Start-Process -FilePath "$app/OnlyUnzip.exe" -ArgumentList "`"$work/a.7z`"" -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { throw "程序启动后立即退出，退出码 $($p.ExitCode)" }
+
+          # 第二个实例：应把参数转交给第一个实例后立即退出
+          $second = Start-Process -FilePath "$app/OnlyUnzip.exe" -ArgumentList "`"$work/b.zip`"", "`"$work/bad.7z`"" -PassThru
+          if (-not $second.WaitForExit(10000)) { throw "第二个实例没有退出" }
+          Start-Sleep -Seconds 5
+
+          # 截图：只截程序窗口，编码后输出到日志，方便在无法下载产物的环境中查看
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          public static class Win { [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); }
+          "@
+          $p.Refresh()
+          $h = $p.MainWindowHandle
+          [Win]::SetForegroundWindow($h) | Out-Null
+          # 先打开导航面板展开文字，便于自动化定位
+
+          Start-Sleep -Seconds 1
+          $r = New-Object Win+RECT
+          [Win]::GetWindowRect($h, [ref]$r) | Out-Null
+          $w = $r.R - $r.L; $hh = $r.B - $r.T
+          "窗口大小 $w x $hh"
+          New-Item -ItemType Directory -Force -Path "artifacts/screens" | Out-Null
+          function Shot($name) {
+            Start-Sleep -Milliseconds 1500
+            $bmp = New-Object System.Drawing.Bitmap $w, $hh
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+            $bmp.Save("artifacts/screens/$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("artifacts/screens/$name.png"))
+            "SCREENSHOT-BEGIN $name"
+            for ($i = 0; $i -lt $b64.Length; $i += 4000) { "SCR-${name}:" + $b64.Substring($i, [Math]::Min(4000, $b64.Length - $i)) }
+            "SCREENSHOT-END $name"
+          }
+          # 用 UI 自动化切换页面
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+          function Nav($label) {
+            $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $label)
+            $item = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+            if ($null -eq $item) { "找不到导航项 $label"; return }
+            $pattern = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+            $pattern.Select()
+          }
+          Shot "home"
+          Nav "设置"; Shot "settings"
+          Nav "密码"; Shot "password"
+          Nav "历史"; Shot "history"
+
+          Stop-Process -Id $p.Id -Force
+          Start-Sleep -Seconds 1
+          if (Test-Path "$app/data/error.log") { Get-Content "$app/data/error.log"; throw "运行时记录了错误" }
+          $lines = Get-ChildItem "$app/data/history/*.jsonl" | Get-Content
+          $lines
+          if ($lines.Count -lt 3) { throw "历史记录应有 3 条，实际 $($lines.Count)" }
+          if (-not ($lines -match 'bad.7z.*"State":"Fail"')) { throw "bad.7z 应为失败" }
+          if (-not ($lines -match '"Password":"123"')) { throw "a.7z 应找到密码 123" }
+          if (-not ($lines -match 'b.zip')) { throw "第二个实例转交的 b.zip 没有被处理" }
+          Remove-Item -Recurse -Force "$app/data"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: artifacts/screens/
+          if-no-files-found: ignore
+
+      - name: 打包
+        shell: pwsh
+        run: Compress-Archive -Path artifacts/OnlyUnzip/* -DestinationPath artifacts/OnlyUnzip-win-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OnlyUnzip-win-x64
+          path: artifacts/OnlyUnzip/
+
+      - name: 读取版本号
+        id: ver
+        shell: pwsh
+        run: |
+          [xml]$x = Get-Content src/OnlyUnzip.App/OnlyUnzip.App.csproj
+          $v = @($x.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ })[0]
+          if (-not $v) { throw "没有读到版本号" }
+          "版本号 $v"
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      # 推送到 main 或推送 v 开头的标签时发布；同一版本号重复发布会更新已有的 Release
+      - name: 发布 Release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          files: artifacts/OnlyUnzip-win-x64.zip
+          name: OnlyUnzip v${{ steps.ver.outputs.version }}
+          body: |
+            下载 OnlyUnzip-win-x64.zip，解压后直接运行 OnlyUnzip.exe，不需要安装，已自带 7-Zip 和运行库。
+
+            1. 从旧版升级：把新版解压到旧版的程序目录中，首次启动会自动导入设置、密码本和历史记录。
+            2. 程序数据保存在程序目录的 data 文件夹中。
+            3. 功能说明见仓库首页的 README。
