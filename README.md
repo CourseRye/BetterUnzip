@@ -4,7 +4,7 @@
 
 ## 1.0 下载与运行
 
-1. 在仓库的 Actions 页面打开最新一次成功的 build，下载 `OnlyUnzip-win-x64`；打了 `v` 开头的标签时，也会在 Releases 中发布 zip。
+1. 在仓库的 Releases 页面下载最新版本的 `OnlyUnzip-win-x64.zip`。代码合并到 main 后会自动编译并发布，版本号取自界面项目的 Version。
 2. 解压后直接运行 `OnlyUnzip.exe`，不需要安装，自带 7-Zip 和运行库。
 3. 程序数据保存在程序目录的 `data` 文件夹；程序目录不可写时，改存到 `%LOCALAPPDATA%\OnlyUnzip`。
 
