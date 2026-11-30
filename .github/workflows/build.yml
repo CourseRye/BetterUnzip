@@ -43,6 +43,8 @@ jobs:
           $work = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/e2e"
           Copy-Item "test-assets/解压密码123 从文件名中读取密码.7z" "$work/a.7z"
           Copy-Item "test-assets/测试模式 将密码写入文件名（无密码）.zip" "$work/b.zip"
+          # 一个损坏的压缩包，用来检查失败统计和“重试失败”按钮
+          [IO.File]::WriteAllBytes("$work/bad.7z", [byte[]](0x37,0x7A,0xBC,0xAF,0x27,0x1C,0,4,1,2,3,4,5,6,7,8,9))
           # 预置设置：开启从文件名读取密码无法用于 a.7z，因此直接放入密码本
           New-Item -ItemType Directory -Force -Path "$app/data" | Out-Null
           '[{"Password":"123","UseCount":0}]' | Set-Content -Encoding utf8 "$app/data/passwords.json"
@@ -52,7 +54,7 @@ jobs:
           if ($p.HasExited) { throw "程序启动后立即退出，退出码 $($p.ExitCode)" }
 
           # 第二个实例：应把参数转交给第一个实例后立即退出
-          $second = Start-Process -FilePath "$app/OnlyUnzip.exe" -ArgumentList "`"$work/b.zip`"" -PassThru
+          $second = Start-Process -FilePath "$app/OnlyUnzip.exe" -ArgumentList "`"$work/b.zip`"", "`"$work/bad.7z`"" -PassThru
           if (-not $second.WaitForExit(10000)) { throw "第二个实例没有退出" }
           Start-Sleep -Seconds 5
 
@@ -106,7 +108,8 @@ jobs:
           if (Test-Path "$app/data/error.log") { Get-Content "$app/data/error.log"; throw "运行时记录了错误" }
           $lines = Get-ChildItem "$app/data/history/*.jsonl" | Get-Content
           $lines
-          if ($lines.Count -lt 2) { throw "历史记录应有 2 条，实际 $($lines.Count)" }
+          if ($lines.Count -lt 3) { throw "历史记录应有 3 条，实际 $($lines.Count)" }
+          if (-not ($lines -match 'bad.7z.*"State":"Fail"')) { throw "bad.7z 应为失败" }
           if (-not ($lines -match '"Password":"123"')) { throw "a.7z 应找到密码 123" }
           if (-not ($lines -match 'b.zip')) { throw "第二个实例转交的 b.zip 没有被处理" }
           Remove-Item -Recurse -Force "$app/data"

@@ -14,6 +14,7 @@ public sealed partial class HomePage : Page
     private DateTime _runStart;
     private DateTime _fileStart;
     private ResultRow? _contextRow;
+    private readonly List<string> _failed = new();
 
     public HomePage()
     {
@@ -106,7 +107,9 @@ public sealed partial class HomePage : Page
     {
         _runStart = DateTime.Now;
         _results.Clear();
+        _failed.Clear();
         SummaryBar.IsOpen = false;
+        SummaryBar.ActionButton = null;
         DropZone.Visibility = Visibility.Collapsed;
         ProgressPanel.Visibility = Visibility.Visible;
         FileIndexText.Text = "准备中";
@@ -141,6 +144,10 @@ public sealed partial class HomePage : Page
     private void OnItemFinished(ArchiveItem item)
     {
         _results.Insert(0, ResultRow.From(item));
+        // 记录失败的文件，供“重试”使用；失败后可能被移动或改名，取处理后的路径
+        if (item.Result.State == ResultState.Fail && item.Result.Kind != ResultKind.UserStopped &&
+            item.Members.FirstOrDefault(File.Exists) is { } path)
+            _failed.Add(path);
     }
 
     private void OnRunFinished(RunSummary summary)
@@ -152,6 +159,14 @@ public sealed partial class HomePage : Page
         var severity = summary.Fail > 0 ? InfoBarSeverity.Warning : InfoBarSeverity.Success;
         var title = summary.Stopped ? "已停止" : "处理完成";
         ShowSummary($"{title}：{summary}，用时 {summary.Elapsed:hh\\:mm\\:ss}", severity);
+        if (_failed.Count > 0)
+        {
+            var retry = new Button { Content = $"重试失败的 {_failed.Count} 个文件" };
+            ToolTipService.SetToolTip(retry, "可以先在密码页添加临时密码再重试");
+            var files = _failed.ToList();
+            retry.Click += (_, _) => Services.Engine.Enqueue(files);
+            SummaryBar.ActionButton = retry;
+        }
     }
 
     private void ShowSummary(string message, InfoBarSeverity severity)

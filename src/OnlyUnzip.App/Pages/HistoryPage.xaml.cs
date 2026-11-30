@@ -69,6 +69,18 @@ public sealed partial class HistoryPage : Page
             Services.OpenInExplorer(row.ExtractPath ?? row.FilePath);
     }
 
+    private void Reprocess_Click(object sender, RoutedEventArgs e)
+    {
+        if (_contextRow is null) return;
+        if (!File.Exists(_contextRow.FilePath))
+        {
+            Services.MainWindow?.ShowError("源文件已不存在：" + _contextRow.FilePath);
+            return;
+        }
+        Services.Engine.Enqueue(new[] { _contextRow.FilePath });
+        Services.MainWindow?.NavigateHome();
+    }
+
     private void OpenSource_Click(object sender, RoutedEventArgs e) => Services.OpenInExplorer(_contextRow?.FilePath);
 
     private void OpenExtract_Click(object sender, RoutedEventArgs e) => Services.OpenInExplorer(_contextRow?.ExtractPath);

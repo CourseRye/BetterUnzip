@@ -49,6 +49,7 @@
             </ListView.ItemTemplate>
             <ListView.ContextFlyout>
                 <MenuFlyout>
+                    <MenuFlyoutItem Text="重新处理" Click="Reprocess_Click" />
                     <MenuFlyoutItem Text="打开源文件位置" Click="OpenSource_Click" />
                     <MenuFlyoutItem Text="打开解压位置" Click="OpenExtract_Click" />
                     <MenuFlyoutItem Text="复制密码" Click="CopyPassword_Click" />
