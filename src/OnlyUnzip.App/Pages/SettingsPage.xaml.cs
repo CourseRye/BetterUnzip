@@ -6,7 +6,7 @@ using OnlyUnzip.Core;
 
 namespace OnlyUnzip.App.Pages;
 
-/// <summary>设置页。控件用代码生成，每项修改立即保存，下一个开始处理的文件即生效。</summary>
+/// <summary>设置页：按“想达到什么”分五组，子选项只在需要时出现，不常用的收进“高级”。每项修改立即保存。</summary>
 public sealed partial class SettingsPage : Page
 {
     private AppSettings _s = new();
@@ -29,106 +29,216 @@ public sealed partial class SettingsPage : Page
         _s = Services.Settings.Snapshot();
         Panel.Children.Clear();
 
-        // ---------- 常规 ----------
-        Section("常规");
+        // ---------- 1 解压到哪里 ----------
+        Section("解压到哪里");
         Card(
-            Choice("处理模式", new[] { ("测试密码", ArchiveMode.Test), ("解压", ArchiveMode.Extract) }, _s.Mode, v => Save(s => s.Mode = v)),
-            Toggle("窗口置顶", null, _s.TopMost, v => Save(s => s.TopMost = v)),
-            Toggle("从文件名中读取密码", "识别 #密码、@密码、【密码】、[密码]、(密码)、密码xxx、解压码xxx、pw xxx，以及按空格分隔的第一段和最后一段",
-                _s.ReadPasswordFromFilename, v => Save(s => s.ReadPasswordFromFilename = v)),
-            Toggle("尝试处理未知格式", "不判断文件类型，所有文件都交给 7-Zip 尝试", _s.TryUnknownFiletype, v => Save(s => s.TryUnknownFiletype = v)),
+            ChoiceWith("位置", new[] { ("压缩包旁边", false), ("指定文件夹", true) }, _s.OutputFolderEnabled,
+                v => Save(s => s.OutputFolderEnabled = v), v => v,
+                FolderPath("文件夹", _s.OutputFolder, v => Save(s => s.OutputFolder = v))),
+            ExtractModeChoice(),
+            ToggleWith("去掉多余的嵌套文件夹", "解压后只剩一层层单独文件夹时，把里面的内容提出来",
+                _s.BreakFolderEnabled, v => Save(s => s.BreakFolderEnabled = v),
+                Choice("方式", new[]
+                {
+                    ("移到顶层：保留最里层的结构", BreakFolderMode.MoveToTop),
+                    ("移出最里层的文件夹", BreakFolderMode.MoveBottom),
+                    ("所有文件平铺到一层", BreakFolderMode.MoveFiles),
+                }, _s.BreakFolderMode, v => Save(s => s.BreakFolderMode = v))));
+
+        // ---------- 2 完成之后 ----------
+        Section("解压完成之后");
+        var successAction = _s.DeleteSourceOnSuccess ? 1 : _s.MoveSourceOnSuccess ? 2 : 0;
+        Card(
+            ChoiceWith("压缩包", new[] { ("保留", 0), ("移到回收站", 1), ("移到指定文件夹", 2) }, successAction,
+                v => SaveSuccess(s =>
+                {
+                    s.DeleteSourceOnSuccess = v == 1;
+                    s.MoveSourceOnSuccess = v == 2;
+                }), v => v == 2,
+                FolderPath("文件夹", _s.MoveSourceOnSuccessPath, v => Save(s => s.MoveSourceOnSuccessPath = v))),
+            ToggleWith("把密码写进压缩包文件名", "解压和只找密码时都生效，例如“123 资料.7z”",
+                _s.WritePasswordOnSuccess || _s.WritePasswordToFilenameOnTest,
+                v => SaveSuccess(s => { s.WritePasswordOnSuccess = v; s.WritePasswordToFilenameOnTest = v; }),
+                Text("密码左边加", _s.WriteLeftText, v => Save(s => s.WriteLeftText = v)),
+                Text("密码右边加", _s.WriteRightText, v => Save(s => s.WriteRightText = v)),
+                Choice("写在", new[] { ("文件名前面", TextPosition.Left), ("文件名后面", TextPosition.Right) },
+                    _s.WritePosition, v => Save(s => s.WritePosition = v))),
+            ToggleWith("在压缩包文件名上加标记", null, _s.InsertTextOnSuccess,
+                v => SaveSuccess(s => s.InsertTextOnSuccess = v),
+                Text("标记", _s.InsertTextOnSuccessText, v => Save(s => s.InsertTextOnSuccessText = v)),
+                Choice("写在", new[] { ("文件名前面", TextPosition.Left), ("文件名后面", TextPosition.Right) },
+                    _s.InsertTextOnSuccessPosition, v => Save(s => s.InsertTextOnSuccessPosition = v))));
+
+        // ---------- 3 失败之后 ----------
+        Section("解压失败之后");
+        Card(
+            Hint("你手动停止的文件不受影响。"),
+            ChoiceWith("压缩包", new[] { ("保留", false), ("移到指定文件夹", true) }, _s.MoveSourceOnFailure,
+                v => SaveFailure(s => s.MoveSourceOnFailure = v), v => v,
+                FolderPath("文件夹", _s.MoveSourceOnFailurePath, v => Save(s => s.MoveSourceOnFailurePath = v))),
+            ToggleWith("在压缩包文件名上加标记", null, _s.InsertTextOnFailure,
+                v => SaveFailure(s => s.InsertTextOnFailure = v),
+                Text("标记", _s.InsertTextOnFailureText, v => Save(s => s.InsertTextOnFailureText = v)),
+                Choice("写在", new[] { ("文件名前面", TextPosition.Left), ("文件名后面", TextPosition.Right) },
+                    _s.InsertTextOnFailurePosition, v => Save(s => s.InsertTextOnFailurePosition = v))));
+
+        // ---------- 4 自动处理 ----------
+        Section("自动处理");
+        Card(
+            ToggleWith("监视文件夹", "新文件下载或复制完成后自动解压", _s.WatchEnabled,
+                v => { Save(s => s.WatchEnabled = v); ApplyWatcher(); },
+                Toggle("包含子文件夹", null, _s.WatchIncludeSubfolders, v => { Save(s => s.WatchIncludeSubfolders = v); ApplyWatcher(); }),
+                WatchFoldersEditor()),
+            Toggle("解压出的压缩包继续解压", "最多 10 层", _s.RecursiveExtract, v => Save(s => s.RecursiveExtract = v)),
+            Toggle("扩展名不对时改为 .7z", "文件开头就是压缩包数据，扩展名却是 .dll、.webp 等时，先改名再处理",
+                _s.FixExtension, v => Save(s => s.FixExtension = v)),
+            ToggleWith("解压前按关键词改名", "例如把“1.7z删除”改为“1.7z”", _s.RenameRulesEnabled,
+                v => Save(s => s.RenameRulesEnabled = v), RenameRulesEditor()),
+            Toggle("处理完成后发系统通知", "只在窗口不在前台时发送", _s.NotifyWhenDone, v => Save(s => s.NotifyWhenDone = v)));
+
+        // ---------- 5 高级，默认折叠 ----------
+        var advanced = new StackPanel { Spacing = 12 };
+        foreach (var row in new[]
+        {
+            Toggle("从文件名中读取密码", "识别 #密码、【密码】、解压码xxx 等写法", _s.ReadPasswordFromFilename, v => Save(s => s.ReadPasswordFromFilename = v)),
+            Toggle("尝试处理认不出格式的文件", "不判断文件类型，所有文件都交给 7-Zip 试一次", _s.TryUnknownFiletype, v => Save(s => s.TryUnknownFiletype = v)),
+            Choice("压缩包里有同名文件时", new[]
+            {
+                ("覆盖", CoverMode.Overwrite), ("跳过", CoverMode.Skip), ("重命名新文件", CoverMode.RenameNew), ("重命名旧文件", CoverMode.RenameOld),
+            }, _s.CoverMode, v => Save(s => s.CoverMode = v), "解压结果放到目标位置时，已有的同名文件不会被覆盖，会自动编号"),
             Choice("zip 文件名编码", new[]
             {
                 ("自动识别", "auto"), ("系统默认", "system"), ("简体中文 GBK", "936"), ("繁体中文 Big5", "950"),
                 ("日文 Shift-JIS", "932"), ("韩文", "949"), ("UTF-8", "65001"),
-            }, _s.ZipCodePage, v => Save(s => s.ZipCodePage = v), "解压出的文件名乱码时修改"),
-            FilePath("7-Zip 路径", "留空使用程序自带的 7-Zip", _s.SevenZipPath, v => Save(s => s.SevenZipPath = v), true));
+            }, _s.ZipCodePage, v => Save(s => s.ZipCodePage = v), "解压出的文件名乱码时再改"),
+            FilePath("7-Zip 路径", "留空使用程序自带的 7-Zip", _s.SevenZipPath, v => Save(s => s.SevenZipPath = v), true),
+            ToggleWith("解压时排除部分文件", null, _s.FilterEnabled, v => Save(s => s.FilterEnabled = v),
+                Lines("排除规则", "每行一条，* 表示任意字符。例如：广告.*、*.html", _s.FilterRules, v => Save(s => s.FilterRules = v))),
+            PreFilterEditor(),
+            LegacyImportRow(),
+        }) advanced.Children.Add(row);
+        Panel.Children.Add(new Expander
+        {
+            Header = "高级",
+            Content = advanced,
+            IsExpanded = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(0, 16, 0, 0),
+        });
+    }
 
-        // ---------- 预筛选 ----------
-        Section("文件预筛选");
-        Card(
-            Choice("筛选方式", new[] { ("不筛选", PreFilterMode.Default), ("黑名单：排除匹配的文件", PreFilterMode.BlackList), ("白名单：只处理匹配的文件", PreFilterMode.WhiteList) },
-                _s.PreFilterMode, v => Save(s => s.PreFilterMode = v)),
-            Lines("黑名单规则", "每行一条正则表达式，匹配文件名，不区分大小写", _s.BlackList, v => Save(s => s.BlackList = v)),
-            Lines("白名单规则", "每行一条正则表达式，匹配文件名，不区分大小写", _s.WhiteList, v => Save(s => s.WhiteList = v)));
+    /// <summary>“完成之后”各项只要有一项开着，就自动打开旧版的总开关，用户不用再管它。</summary>
+    private static void SaveSuccess(Action<AppSettings> change) => Save(s =>
+    {
+        change(s);
+        s.AfterSuccessEnabled = s.DeleteSourceOnSuccess || s.MoveSourceOnSuccess || s.WritePasswordOnSuccess || s.InsertTextOnSuccess;
+    });
 
-        // ---------- 自动改名 ----------
-        Section("解压前自动改名");
-        Card(
-            Toggle("扩展名改为 .7z", "文件开头就是 7z、zip、rar 数据，但扩展名是 .dll、.webp 等其他格式时，统一改为 .7z。不处理分卷和 Office 文档",
-                _s.FixExtension, v => Save(s => s.FixExtension = v)),
-            Toggle("按关键词改名", "在完整文件名中查找并替换，替换为空即删除；改名后目标已存在时跳过该文件",
-                _s.RenameRulesEnabled, v => Save(s => s.RenameRulesEnabled = v)),
-            RenameRulesEditor());
+    private static void SaveFailure(Action<AppSettings> change) => Save(s =>
+    {
+        change(s);
+        s.AfterFailureEnabled = s.MoveSourceOnFailure || s.InsertTextOnFailure;
+    });
 
-        // ---------- 测试模式 ----------
-        Section("测试模式");
-        Card(
-            Toggle("找到密码后写入文件名", null, _s.WritePasswordToFilenameOnTest, v => Save(s => s.WritePasswordToFilenameOnTest = v)),
-            Text("密码左侧文本", _s.WriteLeftText, v => Save(s => s.WriteLeftText = v)),
-            Text("密码右侧文本", _s.WriteRightText, v => Save(s => s.WriteRightText = v)),
-            Choice("写入位置", new[] { ("文件名左侧", TextPosition.Left), ("文件名右侧", TextPosition.Right) }, _s.WritePosition,
-                v => Save(s => s.WritePosition = v), "解压成功后写入密码也使用这里的格式"));
+    /// <summary>解压方式：每个选项配一个结果示例，选中后立即更新。</summary>
+    private UIElement ExtractModeChoice()
+    {
+        var examples = new Dictionary<ExtractMode, string>
+        {
+            [ExtractMode.Smart] = "资料.zip 里只有一个文件：直接放出这个文件；里面只有一个文件夹：放出这个文件夹；有多项：放进“资料”文件夹",
+            [ExtractMode.SameFolder] = "总是放进“资料”文件夹；包里只有一个同名文件夹时去掉这一层",
+            [ExtractMode.Direct] = "包里有什么就原样放出来，不新建文件夹",
+        };
+        var example = Hint(examples[_s.ExtractMode]);
+        var choice = Choice("整理方式", new[]
+        {
+            ("智能", ExtractMode.Smart), ("放进同名文件夹", ExtractMode.SameFolder), ("原样放出", ExtractMode.Direct),
+        }, _s.ExtractMode, v =>
+        {
+            example.Text = examples[v];
+            Save(s => s.ExtractMode = v);
+        });
+        var panel = new StackPanel { Spacing = 4 };
+        panel.Children.Add(choice);
+        panel.Children.Add(example);
+        return panel;
+    }
 
-        // ---------- 解压模式 ----------
-        Section("解压模式");
-        Card(
-            Choice("解压方式", new[]
-            {
-                ("智能解压", ExtractMode.Smart), ("解压到同名文件夹", ExtractMode.SameFolder), ("直接解压", ExtractMode.Direct),
-            }, _s.ExtractMode, v => Save(s => s.ExtractMode = v),
-                "智能解压：逐层进入只有一个文件夹的层级，单个文件直接放出，多个项目放入同名文件夹；同名文件夹：总是新建同名文件夹，包内只有一个同名文件夹时去掉这一层；直接解压：不调整层级"),
-            Choice("压缩包内有重名文件时", new[]
-            {
-                ("覆盖", CoverMode.Overwrite), ("跳过", CoverMode.Skip), ("重命名新文件", CoverMode.RenameNew), ("重命名旧文件", CoverMode.RenameOld),
-            }, _s.CoverMode, v => Save(s => s.CoverMode = v), "移到目标位置时如果已有同名文件或文件夹，会自动编号，不会覆盖已有文件"),
-            Toggle("递归解压", "解压结果里还有压缩包时继续解压，最多 10 层", _s.RecursiveExtract, v => Save(s => s.RecursiveExtract = v)),
-            Toggle("解压到指定文件夹", null, _s.OutputFolderEnabled, v => Save(s => s.OutputFolderEnabled = v)),
-            FolderPath("指定文件夹", _s.OutputFolder, v => Save(s => s.OutputFolder = v)),
-            Toggle("解压时过滤文件", null, _s.FilterEnabled, v => Save(s => s.FilterEnabled = v)),
-            Lines("过滤规则", "每行一条，通配符为 *。例如：广告.*、*汉化组*.*、*.html", _s.FilterRules, v => Save(s => s.FilterRules = v)),
-            Toggle("解压后解散文件夹", null, _s.BreakFolderEnabled, v => Save(s => s.BreakFolderEnabled = v)),
-            Choice("解散方式", new[]
-            {
-                ("移动到顶层目录：保留底层内部结构", BreakFolderMode.MoveToTop),
-                ("移动底层文件夹：把底层文件夹移出", BreakFolderMode.MoveBottom),
-                ("仅移动文件：所有文件平铺", BreakFolderMode.MoveFiles),
-            }, _s.BreakFolderMode, v => Save(s => s.BreakFolderMode = v)));
+    /// <summary>预筛选：选了黑名单或白名单才显示对应的规则。</summary>
+    private UIElement PreFilterEditor()
+    {
+        var black = Lines("跳过这些文件", "每行一条正则表达式，匹配文件名", _s.BlackList, v => Save(s => s.BlackList = v));
+        var white = Lines("只处理这些文件", "每行一条正则表达式，匹配文件名", _s.WhiteList, v => Save(s => s.WhiteList = v));
+        void Show(PreFilterMode m)
+        {
+            black.Visibility = m == PreFilterMode.BlackList ? Visibility.Visible : Visibility.Collapsed;
+            white.Visibility = m == PreFilterMode.WhiteList ? Visibility.Visible : Visibility.Collapsed;
+        }
+        Show(_s.PreFilterMode);
+        var choice = Choice("拖入文件夹时筛选文件", new[]
+        {
+            ("不筛选", PreFilterMode.Default), ("跳过匹配的文件", PreFilterMode.BlackList), ("只处理匹配的文件", PreFilterMode.WhiteList),
+        }, _s.PreFilterMode, v => { Show(v); Save(s => s.PreFilterMode = v); });
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(choice);
+        panel.Children.Add(Indent(black));
+        panel.Children.Add(Indent(white));
+        return panel;
+    }
 
-        Section("解压成功后");
-        Card(
-            Toggle("启用", null, _s.AfterSuccessEnabled, v => Save(s => s.AfterSuccessEnabled = v)),
-            Toggle("删除源文件", "移到回收站，分卷会一起删除", _s.DeleteSourceOnSuccess, v => Save(s => s.DeleteSourceOnSuccess = v)),
-            Toggle("移动源文件", null, _s.MoveSourceOnSuccess, v => Save(s => s.MoveSourceOnSuccess = v)),
-            FolderPath("移动到", _s.MoveSourceOnSuccessPath, v => Save(s => s.MoveSourceOnSuccessPath = v)),
-            Toggle("把密码写入源文件名", "格式见测试模式", _s.WritePasswordOnSuccess, v => Save(s => s.WritePasswordOnSuccess = v)),
-            Toggle("在源文件名中插入文本", null, _s.InsertTextOnSuccess, v => Save(s => s.InsertTextOnSuccess = v)),
-            Text("插入的文本", _s.InsertTextOnSuccessText, v => Save(s => s.InsertTextOnSuccessText = v)),
-            Choice("插入位置", new[] { ("左侧", TextPosition.Left), ("右侧", TextPosition.Right) }, _s.InsertTextOnSuccessPosition,
-                v => Save(s => s.InsertTextOnSuccessPosition = v)));
-
-        Section("解压失败后");
-        Card(
-            Toggle("启用", "用户手动停止的文件不处理", _s.AfterFailureEnabled, v => Save(s => s.AfterFailureEnabled = v)),
-            Toggle("移动源文件", null, _s.MoveSourceOnFailure, v => Save(s => s.MoveSourceOnFailure = v)),
-            FolderPath("移动到", _s.MoveSourceOnFailurePath, v => Save(s => s.MoveSourceOnFailurePath = v)),
-            Toggle("在源文件名中插入文本", null, _s.InsertTextOnFailure, v => Save(s => s.InsertTextOnFailure = v)),
-            Text("插入的文本", _s.InsertTextOnFailureText, v => Save(s => s.InsertTextOnFailureText = v)),
-            Choice("插入位置", new[] { ("左侧", TextPosition.Left), ("右侧", TextPosition.Right) }, _s.InsertTextOnFailurePosition,
-                v => Save(s => s.InsertTextOnFailurePosition = v)));
-
-        // ---------- 监视文件夹 ----------
-        Section("监视文件夹");
-        Card(
-            Toggle("启用", "新文件下载或复制完成后自动处理，处理方式与拖入相同", _s.WatchEnabled, v => { Save(s => s.WatchEnabled = v); ApplyWatcher(); }),
-            Toggle("包含子文件夹", null, _s.WatchIncludeSubfolders, v => { Save(s => s.WatchIncludeSubfolders = v); ApplyWatcher(); }),
-            WatchFoldersEditor());
-
-        // ---------- 数据 ----------
-        Section("数据");
-        var import = new Button { Content = "从旧版导入数据" };
+    private UIElement LegacyImportRow()
+    {
+        var import = new Button { Content = "选择旧版文件夹" };
         import.Click += ImportLegacy_Click;
-        Card(Hint("导入旧版 OnlyUnzip 程序目录中的设置、密码本（含使用次数）和历史记录。已有的密码会合并，不会丢失。"), import);
+        return Labeled("从旧版 OnlyUnzip 导入数据", "设置、密码本和历史记录；已有的密码会合并", import);
+    }
+
+    /// <summary>开关加上只在打开时显示的子选项。</summary>
+    private static UIElement ToggleWith(string header, string? hint, bool value, Action<bool> set, params UIElement[] details)
+    {
+        var detailPanel = DetailPanel(details, value);
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(Toggle(header, hint, value, v =>
+        {
+            detailPanel.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
+            set(v);
+        }));
+        panel.Children.Add(detailPanel);
+        return panel;
+    }
+
+    /// <summary>选项加上只在特定值时显示的子选项。</summary>
+    private static UIElement ChoiceWith<T>(string header, (string Label, T Value)[] options, T value, Action<T> set,
+        Func<T, bool> showDetails, params UIElement[] details)
+    {
+        var detailPanel = DetailPanel(details, showDetails(value));
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(Choice(header, options, value, v =>
+        {
+            detailPanel.Visibility = showDetails(v) ? Visibility.Visible : Visibility.Collapsed;
+            set(v);
+        }));
+        panel.Children.Add(detailPanel);
+        return panel;
+    }
+
+    private static StackPanel DetailPanel(UIElement[] details, bool visible)
+    {
+        var panel = new StackPanel
+        {
+            Spacing = 10,
+            Margin = new Thickness(16, 0, 0, 4),
+            Visibility = visible ? Visibility.Visible : Visibility.Collapsed,
+        };
+        foreach (var d in details) panel.Children.Add(d);
+        return panel;
+    }
+
+    private static UIElement Indent(UIElement element)
+    {
+        var border = new Border { Margin = new Thickness(16, 0, 0, 0), Child = element };
+        return border;
     }
 
     private static void ApplyWatcher() => Services.Watcher.Apply(Services.Settings.Snapshot());
