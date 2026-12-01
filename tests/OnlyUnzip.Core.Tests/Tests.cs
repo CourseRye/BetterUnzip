@@ -676,6 +676,24 @@ public sealed class Tests
         True(Directory.GetFiles(Out("bk")).Length == 1, "删除前应备份");
     }
 
+    public void T_History_KeepLatest()
+    {
+        var dir = Out("keep");
+        var h = new HistoryStore(dir);
+        var start = DateTime.Now.AddDays(-3);
+        for (var i = 0; i < 8; i++)
+            h.Add(new HistoryRecord { Time = start.AddHours(i * 12), FilePath = $"D:/x/{i}.zip", State = ResultState.Success, ResultText = "成功" });
+        h.KeepLatest(5);
+        var left = h.Query();
+        Eq(5, left.Count, "只留 5 条");
+        Eq("D:/x/7.zip", left[0].FilePath, "最新的在最前");
+        Eq("D:/x/3.zip", left[4].FilePath, "最旧的被删掉");
+        // 重新读文件，磁盘上也只剩 5 条
+        Eq(5, new HistoryStore(dir).Query().Count, "磁盘上只剩 5 条");
+        h.KeepLatest(5);
+        Eq(5, h.Query().Count, "再次调用不变");
+    }
+
     public void T_History_QueryAndFilter()
     {
         var h = new HistoryStore(Out("h"));

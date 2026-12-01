@@ -5,7 +5,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:OnlyUnzip.App.Pages"
     NavigationCacheMode="Required">
-    <Grid Padding="16,8,16,16" RowSpacing="12">
+    <Grid Padding="16,0,16,16" RowSpacing="12">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -13,57 +13,58 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- 拖放区；处理中切换为进度卡片 -->
-        <Grid Grid.Row="0" MinHeight="190">
+        <!-- 拖放区；处理中切换为进度 -->
+        <Grid Grid.Row="0" Height="160">
             <Grid x:Name="DropZone">
-                <Rectangle RadiusX="12" RadiusY="12" StrokeThickness="2" StrokeDashArray="4,3"
+                <Rectangle RadiusX="8" RadiusY="8" StrokeThickness="0.5" StrokeDashArray="8,8"
                            Stroke="{ThemeResource ControlStrongStrokeColorDefaultBrush}"
                            Fill="{ThemeResource LayerFillColorDefaultBrush}" />
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" Padding="16">
-                    <FontIcon Glyph="&#xE896;" FontSize="36" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                    <TextBlock Text="拖入压缩包或文件夹" HorizontalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                    <TextBlock Text="自动找密码，解压到压缩包旁边，成功后压缩包移到回收站" HorizontalAlignment="Center"
-                               TextAlignment="Center" Style="{StaticResource HintText}" />
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                    <FontIcon Glyph="&#xE896;" FontSize="32" Margin="0,0,0,4" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                    <TextBlock Text="拖入压缩包或文件夹" HorizontalAlignment="Center" />
                     <HyperlinkButton Content="选择文件" HorizontalAlignment="Center" Click="PickFiles_Click" />
                 </StackPanel>
             </Grid>
 
-            <Border x:Name="ProgressPanel" Visibility="Collapsed" Style="{StaticResource CardBorder}">
-                <StackPanel Spacing="8" VerticalAlignment="Center">
-                    <Grid ColumnSpacing="8">
+            <Border x:Name="ProgressPanel" Visibility="Collapsed" Style="{StaticResource Card}" Padding="16">
+                <Grid RowSpacing="12" VerticalAlignment="Center">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <StackPanel>
-                            <TextBlock x:Name="CurrentFileText" Style="{StaticResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis" />
-                            <TextBlock x:Name="StageText" Style="{StaticResource HintText}" TextTrimming="CharacterEllipsis" />
+                        <StackPanel Spacing="4" VerticalAlignment="Center">
+                            <TextBlock x:Name="CurrentFileText" Style="{StaticResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                            <TextBlock x:Name="StageText" Style="{StaticResource SecondaryText}" TextTrimming="CharacterEllipsis" />
                         </StackPanel>
-                        <Button x:Name="StopButton" Grid.Column="1" Content="停止" VerticalAlignment="Top" Click="Stop_Click"
-                                ToolTipService.ToolTip="停下后可以继续剩下的" />
+                        <Button x:Name="StopButton" Grid.Column="1" Content="停止" VerticalAlignment="Center" Click="Stop_Click" />
                     </Grid>
-                    <ProgressBar x:Name="StageBar" Maximum="100" />
-                    <TextBlock x:Name="OverallText" Style="{StaticResource HintText}" />
-                </StackPanel>
+                    <ProgressBar x:Name="StageBar" Grid.Row="1" Maximum="100" />
+                    <TextBlock x:Name="OverallText" Grid.Row="2" Style="{StaticResource SecondaryText}" />
+                </Grid>
             </Border>
         </Grid>
 
-        <!-- 本次要先试的密码：只在本次运行中有效，用上的会自动存进密码本 -->
-        <StackPanel Grid.Row="1" Spacing="6">
-            <TextBox x:Name="PasswordInput" PlaceholderText="知道密码就粘贴在这里，按回车，会最先尝试"
-                     KeyDown="PasswordInput_KeyDown" />
+        <!-- 本次先试的密码：只在本次运行中有效，用上的会自动存进密码本 -->
+        <StackPanel Grid.Row="1" Spacing="8">
+            <TextBox x:Name="PasswordInput" PlaceholderText="已知密码，回车添加" KeyDown="PasswordInput_KeyDown" />
             <ItemsControl x:Name="PasswordChips">
                 <ItemsControl.ItemsPanel>
                     <ItemsPanelTemplate>
-                        <StackPanel Orientation="Horizontal" Spacing="6" />
+                        <StackPanel Orientation="Horizontal" Spacing="8" />
                     </ItemsPanelTemplate>
                 </ItemsControl.ItemsPanel>
                 <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="x:String">
-                        <Button Click="RemoveChip_Click" Tag="{x:Bind}" Padding="8,2" ToolTipService.ToolTip="不再先试这个密码">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
+                        <Button Click="RemoveChip_Click" Tag="{x:Bind}" Padding="8,4">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
                                 <TextBlock Text="{x:Bind}" />
-                                <FontIcon Glyph="&#xE711;" FontSize="10" />
+                                <FontIcon Glyph="&#xE711;" FontSize="12" />
                             </StackPanel>
                         </Button>
                     </DataTemplate>
@@ -73,10 +74,13 @@
 
         <InfoBar x:Name="SummaryBar" Grid.Row="2" IsOpen="False" IsClosable="True" />
 
-        <ListView x:Name="ResultList" Grid.Row="3" SelectionMode="None" IsItemClickEnabled="False">
+        <!-- 最近 50 条结果；左右伸出 12，让悬停底色有余量，文字仍和上面对齐 -->
+        <ListView x:Name="ResultList" Grid.Row="3" Margin="-12,0" SelectionMode="None" IsItemClickEnabled="False"
+                  ItemContainerStyle="{StaticResource FlushItem}"
+                  IsRightTapEnabled="True" RightTapped="ResultList_RightTapped" DoubleTapped="ResultList_DoubleTapped">
             <ListView.ItemTemplate>
                 <DataTemplate x:DataType="local:ResultRow">
-                    <Grid ColumnSpacing="10" Padding="0,6" RowSpacing="6">
+                    <Grid ColumnSpacing="12" Padding="0,8" RowSpacing="8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
@@ -86,15 +90,16 @@
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
+                        <!-- 图标和第一行文字（行高 20）居中对齐 -->
                         <FontIcon Glyph="{x:Bind Glyph}" Foreground="{x:Bind Brush}" FontSize="16" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" />
-                            <TextBlock Text="{x:Bind Subtitle}" Style="{StaticResource HintText}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                            <TextBlock Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                            <TextBlock Text="{x:Bind Subtitle}" Style="{StaticResource SecondaryText}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
                         </StackPanel>
                         <Button Grid.Column="2" Content="打开" Visibility="{x:Bind CanOpen}" Click="Open_Click" VerticalAlignment="Center" />
                         <!-- 没找到密码：就地输入，回车后重试本轮所有需要密码的文件 -->
                         <TextBox Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Visibility="{x:Bind NeedsPassword}"
-                                 PlaceholderText="输入密码，按回车重试" KeyDown="RowPassword_KeyDown" />
+                                 PlaceholderText="输入密码，回车重试" KeyDown="RowPassword_KeyDown" />
                     </Grid>
                 </DataTemplate>
             </ListView.ItemTemplate>

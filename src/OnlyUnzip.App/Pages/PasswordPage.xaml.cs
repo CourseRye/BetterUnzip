@@ -36,9 +36,9 @@ public sealed partial class PasswordPage : Page
             ? entries
             : entries.Where(e => e.Password.Contains(keyword, StringComparison.OrdinalIgnoreCase)).ToList();
         PasswordList.ItemsSource = shown;
-        CountText.Text = keyword.Length == 0 ? $"共 {entries.Count} 个"
-            : shown.Count == 0 ? $"没有找到，按回车把“{keyword}”加进密码本"
-            : $"找到 {shown.Count} 个，共 {entries.Count} 个";
+        CountText.Text = keyword.Length == 0 ? $"{entries.Count} 个"
+            : shown.Count == 0 ? "没有找到，回车添加"
+            : $"{shown.Count} / {entries.Count}";
     }
 
     private void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args) => Reload();
@@ -51,14 +51,14 @@ public sealed partial class PasswordPage : Page
         var added = Services.Passwords.Add(passwords);
         SearchBox.Text = string.Empty;
         Reload();
-        ShowInfo(added > 0 ? $"已添加 {added} 个密码" : "这个密码已经在密码本里了");
+        ShowInfo(added > 0 ? $"已添加 {added} 个" : "已经有了");
     }
 
     private void PasswordList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         var count = PasswordList.SelectedItems.Count;
         DeleteButton.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        DeleteButton.Label = count > 1 ? $"删除 {count} 个" : "删除";
+        DeleteButton.Content = count > 1 ? $"删除 {count} 个" : "删除";
         if (count == 0 && _dirty) Reload();
     }
 
@@ -94,9 +94,9 @@ public sealed partial class PasswordPage : Page
             }
         }
         var added = Services.Passwords.Count - before;
-        var message = added > 0 ? $"已导入，新增 {added} 个密码" : "这些密码都已经在密码本里了";
+        var message = added > 0 ? $"已导入 {added} 个" : "没有新密码";
         if (failed.Count > 0)
-            ShowInfo((added > 0 ? message + "。" : "") + "无法读取：" + string.Join("、", failed), severity: InfoBarSeverity.Warning);
+            ShowInfo((added > 0 ? message + "，" : "") + "无法读取 " + string.Join("、", failed), severity: InfoBarSeverity.Warning);
         else
             ShowInfo(message);
     }
@@ -123,12 +123,12 @@ public sealed partial class PasswordPage : Page
         try
         {
             await File.WriteAllTextAsync(path, Services.Passwords.ExportText());
-            ShowInfo("已导出到 " + path);
+            ShowInfo("已导出");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Services.Log(ex);
-            ShowInfo("无法写入这个位置，换一个文件夹试试", severity: InfoBarSeverity.Warning);
+            ShowInfo("无法写入，换个位置试试", severity: InfoBarSeverity.Warning);
         }
     }
 
@@ -147,7 +147,7 @@ public sealed partial class PasswordPage : Page
             Services.Passwords.Import(selected);
             PageInfo.IsOpen = false;
         };
-        ShowInfo($"已删除 {selected.Count} 个密码", undo);
+        ShowInfo($"已删除 {selected.Count} 个", undo);
     }
 
     private void ShowInfo(string message, ButtonBase? action = null,

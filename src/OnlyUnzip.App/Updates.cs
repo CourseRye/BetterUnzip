@@ -4,19 +4,20 @@ using OnlyUnzip.Core;
 namespace OnlyUnzip.App;
 
 /// <summary>
-/// 一键更新：启动后在后台悄悄查一次新版本，有新版本时在窗口顶部提示；
-/// 点一下就下载、替换文件、重启，设置和密码本都在 data 文件夹里，不受影响。
-/// 正在解压时不会打断，等当前任务做完再重启。
+/// 自动更新，不打扰用户：启动后在后台查新版本并下载好，关闭窗口时顺手替换文件，下次打开就是新版。
+/// 设置、密码本都在 data 文件夹里，不受影响。想马上用新版，可以在“关于”里点“立即重启”。
+/// 程序放在不能写入的位置（如 Program Files）时，只在“关于”里提示去下载。
 /// </summary>
 public static class Updates
 {
     public enum Stage
     {
-        None,          // 还没查，或查不到（网络不通时不打扰用户）
+        None,           // 还没查，或查不到（网络不通时不打扰用户）
         UpToDate,
-        Available,
         Downloading,
-        WaitingForIdle, // 新版本已装好，等当前任务做完再重启
+        Ready,          // 已下载并校验，关闭窗口时安装
+        Manual,         // 有新版本，但只能手动下载
+        WaitingForIdle, // 点了“立即重启”，等当前任务做完
         Restarting,
         Failed,
     }
@@ -24,6 +25,7 @@ public static class Updates
     private static readonly HttpClient Http = Updater.CreateHttpClient();
     private static readonly string AppDir = AppContext.BaseDirectory;
     private static Microsoft.UI.Dispatching.DispatcherQueueTimer? _idleTimer;
+    private static string? _zip;
 
     public static Stage Current { get; private set; } = Stage.None;
     public static UpdateInfo? Info { get; private set; }
@@ -35,54 +37,38 @@ public static class Updates
     public static Version CurrentVersion =>
         Updater.Normalize(typeof(Updates).Assembly.GetName().Version ?? new Version(0, 0, 0));
 
-    /// <summary>程序放在不能写入的位置（如 Program Files）时，只能去发布页手动下载。</summary>
-    public static bool CanInstall { get; } = Updater.CanUpdateInPlace(AppContext.BaseDirectory);
+    private static readonly bool CanInstall = Updater.CanUpdateInPlace(AppContext.BaseDirectory);
 
-    /// <summary>启动时调用：清理上次更新留下的旧文件，稍后在后台查新版本。</summary>
+    /// <summary>启动时调用：清理上次更新留下的旧文件，稍后在后台查新版本并下载。</summary>
     public static async void Start()
     {
         try
         {
             await Task.Run(() => Updater.CleanupOld(AppDir));
             await Task.Delay(TimeSpan.FromSeconds(3));
-            await CheckAsync();
-        }
-        catch (Exception e)
-        {
-            Services.Log(e);
-        }
-    }
-
-    public static async Task CheckAsync()
-    {
-        if (Current is Stage.Downloading or Stage.WaitingForIdle or Stage.Restarting) return;
-        try
-        {
             Info = await Updater.CheckAsync(Http, CurrentVersion, CancellationToken.None,
                 Environment.GetEnvironmentVariable("BETTERUNZIP_UPDATE_FEED"));
-            Set(Info is null ? Stage.UpToDate : Stage.Available);
+            if (Info is null) Set(Stage.UpToDate);
+            else if (!CanInstall) Set(Stage.Manual);
+            else await DownloadAsync(Info);
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
         {
             // 没联网、GitHub 访问不了或限流：下次启动再查，不打扰用户，也不算错误
+            if (Current == Stage.Downloading) Set(Stage.Failed);
         }
         catch (Exception e)
         {
             Services.Log(e);
+            Set(Stage.Failed);
         }
     }
 
-    /// <summary>按下“更新”：下载、替换、重启。不能直接替换时打开发布页。</summary>
-    public static async void Install()
+    private static async Task DownloadAsync(UpdateInfo info)
     {
-        if (Info is not { } info || Current is Stage.Downloading or Stage.WaitingForIdle or Stage.Restarting) return;
-        if (!CanInstall)
-        {
-            OpenReleasePage();
-            return;
-        }
         var zip = Path.Combine(Path.GetTempPath(), $"BetterUnzip-{info.Version}.zip");
-        try
+        // 上次已经下好但没来得及安装：校验通过就直接用
+        if (!File.Exists(zip) || !await Task.Run(() => IsValid(zip, info)))
         {
             Progress = 0;
             Set(Stage.Downloading);
@@ -94,22 +80,47 @@ public static class Updates
                 Changed?.Invoke();
             });
             await Updater.DownloadAsync(Http, info, zip, progress, CancellationToken.None);
-            await Task.Run(() => Updater.Apply(zip, AppDir));
+        }
+        _zip = zip;
+        Set(Stage.Ready);
+    }
+
+    private static bool IsValid(string zip, UpdateInfo info)
+    {
+        try
+        {
+            Updater.Verify(zip, info);
+            return true;
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>关闭窗口时调用：替换程序文件。失败只记日志，当前版本照常可用，下次启动再试。</summary>
+    public static async Task InstallOnExitAsync()
+    {
+        if (Current != Stage.Ready || _zip is null) return;
+        try
+        {
+            await Task.Run(() => Updater.Apply(_zip, AppDir));
+            DeleteZip();
         }
         catch (Exception e)
         {
             Services.Log(e);
-            Set(Stage.Failed);
-            return;
         }
-        finally
-        {
-            try { File.Delete(zip); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        }
-        RestartWhenIdle();
     }
 
-    public static void OpenReleasePage()
+    /// <summary>“关于”里的按钮：装好的新版本立即重启生效；不能自动更新时打开下载页。</summary>
+    public static void Act()
+    {
+        if (Current == Stage.Ready) RestartWhenIdle();
+        else if (Current is Stage.Manual or Stage.Failed) OpenReleasePage();
+    }
+
+    private static void OpenReleasePage()
     {
         try
         {
@@ -139,11 +150,13 @@ public static class Updates
         _idleTimer.Start();
     }
 
-    private static void Restart()
+    private static async void Restart()
     {
         Set(Stage.Restarting);
         try
         {
+            await Task.Run(() => Updater.Apply(_zip!, AppDir));
+            DeleteZip();
             var exe = Path.Combine(AppDir, "BetterUnzip.exe");
             var start = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = AppDir };
             start.ArgumentList.Add(Program.UpdatedArg);
@@ -152,12 +165,18 @@ public static class Updates
         }
         catch (Exception e)
         {
-            // 新文件已经换好，只是没能自动重启：让用户自己重新打开即可
-            Services.Report(e, "新版本已装好，请重新打开 BetterUnzip");
+            Services.Log(e);
+            Set(Stage.Failed);
             return;
         }
         Services.MainWindow?.SaveWindowSize();
         Microsoft.UI.Xaml.Application.Current.Exit();
+    }
+
+    private static void DeleteZip()
+    {
+        try { if (_zip is not null) File.Delete(_zip); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
     private static void Set(Stage stage)

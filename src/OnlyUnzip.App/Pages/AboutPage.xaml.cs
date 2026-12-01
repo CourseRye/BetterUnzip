@@ -5,12 +5,33 @@ namespace OnlyUnzip.App.Pages;
 
 public sealed partial class AboutPage : Page
 {
+    private readonly TextBlock _updateText = Cards.Secondary();
+    private readonly Button _updateButton = new() { Visibility = Visibility.Collapsed };
+
     public AboutPage()
     {
         InitializeComponent();
-        var version = typeof(AboutPage).Assembly.GetName().Version;
-        VersionText.Text = $"版本 {version?.ToString(3)}  ·  {SevenZipText()}";
-        DataDirText.Text = "数据目录：" + Services.Paths.DataDir;
+
+        var version = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        version.Children.Add(_updateText);
+        version.Children.Add(_updateButton);
+        _updateButton.Click += (_, _) => Updates.Act();
+        Panel.Children.Add(Cards.Card(Cards.Row($"BetterUnzip {Updates.CurrentVersion.ToString(3)}", version)));
+
+        Panel.Children.Add(Cards.Card(Cards.Row("7-Zip", Cards.Secondary(SevenZipVersion()))));
+
+        var open = new Button { Content = "打开" };
+        open.Click += (_, _) => System.Diagnostics.Process.Start("explorer.exe", $"\"{Services.Paths.DataDir}\"");
+        Panel.Children.Add(Cards.Card(Cards.Row("数据文件夹", open)));
+
+        Panel.Children.Add(Cards.GroupTitle("致谢"));
+        Panel.Children.Add(Cards.Card(Cards.Row("原项目", new HyperlinkButton
+        {
+            Content = "PPJUST/OnlyUnzip", NavigateUri = new Uri("https://github.com/PPJUST/OnlyUnzip"), Margin = new Thickness(0, 0, -12, 0),
+        })));
+        // 7-Zip 按 GNU LGPL 随附，许可文本在 7-Zip 文件夹的 License.txt
+        Panel.Children.Add(Cards.Card(Cards.Row("7-Zip", Cards.Secondary("© Igor Pavlov，GNU LGPL"))));
+
         Loaded += (_, _) =>
         {
             Updates.Changed += ShowUpdate;
@@ -19,47 +40,36 @@ public sealed partial class AboutPage : Page
         Unloaded += (_, _) => Updates.Changed -= ShowUpdate;
     }
 
-    /// <summary>窗口顶部的更新提示被关掉后，这里仍然可以更新。</summary>
+    /// <summary>更新在后台自动完成，这里只显示状态；想马上用新版可以点“立即重启”。</summary>
     private void ShowUpdate()
     {
-        var version = Updates.Info?.Version;
-        UpdateText.Text = Updates.Current switch
+        var v = Updates.Info?.Version;
+        (string Text, string? Action) state = Updates.Current switch
         {
-            Updates.Stage.UpToDate => "已是最新版本",
-            Updates.Stage.Available => $"有新版本 {version}",
-            Updates.Stage.Failed => $"更新到 {version} 没有完成",
-            Updates.Stage.Downloading => $"正在下载 {version}  {Updates.Progress:P0}",
-            Updates.Stage.WaitingForIdle => "新版本已装好，当前解压完成后自动重启",
-            Updates.Stage.Restarting => "正在重启…",
-            _ => "",
+            Updates.Stage.UpToDate => ("已是最新", null),
+            Updates.Stage.Downloading => ($"正在下载 {Updates.Progress:P0}", null),
+            Updates.Stage.Ready => ($"{v} 将在关闭后更新", "立即重启"),
+            Updates.Stage.Manual => ($"有新版本 {v}", "下载"),
+            Updates.Stage.WaitingForIdle => ("解压完成后重启", null),
+            Updates.Stage.Restarting => ("正在重启", null),
+            Updates.Stage.Failed => ("更新失败", "下载"),
+            _ => ("", null),
         };
-        var actionable = Updates.Current is Updates.Stage.Available or Updates.Stage.Failed;
-        UpdateButton.Content = Updates.Current == Updates.Stage.Available && Updates.CanInstall ? "更新并重启" : "前往下载";
-        UpdateButton.Visibility = actionable ? Visibility.Visible : Visibility.Collapsed;
-        UpdatePanel.Visibility = UpdateText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        _updateText.Text = state.Text;
+        _updateButton.Content = state.Action;
+        _updateButton.Visibility = state.Action is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void Update_Click(object sender, RoutedEventArgs e)
-    {
-        if (Updates.Current == Updates.Stage.Failed) Updates.OpenReleasePage();
-        else Updates.Install();
-    }
-
-    /// <summary>说明正在用哪个 7-Zip：自带的，还是系统里装的更新版本。</summary>
-    private static string SevenZipText()
+    private static string SevenZipVersion()
     {
         try
         {
             var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(Services.SevenZip);
-            var bundled = Services.SevenZip.StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase);
-            return $"7-Zip {info.FileMajorPart}.{info.FileMinorPart:00}" + (bundled ? "（自带）" : "（使用系统中安装的较新版本）");
+            return $"{info.FileMajorPart}.{info.FileMinorPart:00}";
         }
         catch (Exception)
         {
-            return "7-Zip";
+            return "";
         }
     }
-
-    private void OpenData_Click(object sender, RoutedEventArgs e) =>
-        System.Diagnostics.Process.Start("explorer.exe", $"\"{Services.Paths.DataDir}\"");
 }

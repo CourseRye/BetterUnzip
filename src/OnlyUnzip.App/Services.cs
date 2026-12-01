@@ -26,7 +26,7 @@ public static class Services
         SevenZip = PickNewestSevenZip();
         Engine = new TaskEngine(Settings, Passwords, History, _ => SevenZip);
         // 处理中的意外错误：记日志，并在界面上简短提示一次
-        Engine.Error += e => Report(e, "处理时出了点问题，已记录到日志");
+        Engine.Error += e => Report(e, "处理出错，已记入日志");
         Watcher = new FolderWatcher(Engine);
         Watcher.Error += msg => Log(new Exception(msg));
         Watcher.Apply(Settings.Snapshot());

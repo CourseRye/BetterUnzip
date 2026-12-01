@@ -17,7 +17,7 @@ public partial class App : Application
         UnhandledException += (_, e) =>
         {
             e.Handled = true;
-            Services.Report(e.Exception, "出了点问题，已记录到日志");
+            Services.Report(e.Exception, "出错了，已记入日志");
         };
     }
 

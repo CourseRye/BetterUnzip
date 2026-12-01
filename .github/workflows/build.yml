@@ -72,8 +72,6 @@ jobs:
           $p.Refresh()
           $h = $p.MainWindowHandle
           [Win]::SetForegroundWindow($h) | Out-Null
-          # 先打开导航面板展开文字，便于自动化定位
-
           Start-Sleep -Seconds 1
           $r = New-Object Win+RECT
           [Win]::GetWindowRect($h, [ref]$r) | Out-Null
@@ -94,17 +92,22 @@ jobs:
           # 用 UI 自动化切换页面
           Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
           $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+          # 点按钮进入页面：右上角“设置”，设置里的“密码本”“关于”，左上角“返回”
           function Nav($label) {
             $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $label)
-            $item = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-            if ($null -eq $item) { "找不到导航项 $label"; return }
-            $pattern = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
-            $pattern.Select()
+            $item = $null; $t = [Diagnostics.Stopwatch]::StartNew()
+            while ($null -eq $item -and $t.ElapsedMilliseconds -lt 5000) {
+              $item = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+              if ($null -eq $item) { Start-Sleep -Milliseconds 200 }
+            }
+            if ($null -eq $item) { throw "找不到按钮 $label" }
+            $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            Start-Sleep -Milliseconds 500
           }
           Shot "home"
           Nav "设置"; Shot "settings"
-          Nav "密码"; Shot "password"
-          Nav "历史"; Shot "history"
+          Nav "关于"; Shot "about"
+          Nav "返回"
 
           # 导入、导出密码：点按钮应弹出系统选择框，填入路径确认后真正导入或导出
           Add-Type @"
@@ -175,7 +178,7 @@ jobs:
             if ([Mouse]::FindDialog($p.Id) -ne [IntPtr]::Zero) { Shot "dialog-stuck-$label"; throw "按回车后选择框没有关闭" }
             Start-Sleep -Seconds 2
           }
-          Nav "密码"; Start-Sleep -Seconds 1
+          Nav "密码本"; Shot "password"
           "imported-pw-1`nimported-pw-2" | Set-Content -Encoding utf8 "$work/import.txt"
           UseDialog "导入" "$work\import.txt"
           if (-not ((Get-Content "$app/data/passwords.json" -Raw) -match "imported-pw-2")) { Get-Content "$app/data/passwords.json"; throw "导入后密码本里没有新密码" }
@@ -184,6 +187,7 @@ jobs:
           if (-not (Test-Path "$work/export.txt")) { throw "导出文件没有生成" }
           if (-not ((Get-Content "$work/export.txt" -Raw) -match "imported-pw-1")) { throw "导出内容不对" }
           "导出成功"
+          Nav "返回"; Nav "返回"; Shot "home-back"
 
           Stop-Process -Id $p.Id -Force
           Start-Sleep -Seconds 1
@@ -196,8 +200,8 @@ jobs:
           if (-not ($lines -match 'b.zip')) { throw "第二个实例转交的 b.zip 没有被处理" }
           Remove-Item -Recurse -Force "$app/data"
 
-      # 一键更新：本地起一个假的发布源，点「更新并重启」，检查文件被替换、程序重启、设置保留、旧文件清理
-      - name: 一键更新端到端测试
+      # 自动更新：本地起一个假的发布源；程序应在后台下载好，关闭窗口时替换文件，下次打开是新版，设置保留、旧文件清理
+      - name: 自动更新端到端测试
         shell: pwsh
         run: |
           $src = Resolve-Path "artifacts/BetterUnzip"
@@ -239,49 +243,38 @@ jobs:
           while ($sw.ElapsedMilliseconds -lt 30000) { $p.Refresh(); if ($p.MainWindowHandle -ne 0 -or $p.HasExited) { break }; Start-Sleep -Milliseconds 100 }
           if ($p.HasExited) { throw "程序启动后立即退出" }
 
-          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-          $win = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
-          $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, "更新并重启")
-          $button = $null
+          # 等后台下载完成（文件大小到位后再留几秒做校验）
+          $zip = Join-Path ([IO.Path]::GetTempPath()) "BetterUnzip-99.0.0.zip"
           $sw.Restart()
-          while ($null -eq $button -and $sw.ElapsedMilliseconds -lt 30000) {
-            $button = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-            Start-Sleep -Milliseconds 300
-          }
-          if ($null -eq $button) { Receive-Job $server; throw "没有出现「更新并重启」按钮" }
-          "看到更新提示，用时 $($sw.ElapsedMilliseconds) ms"
-          $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+          while ($sw.ElapsedMilliseconds -lt 60000 -and -not ((Test-Path $zip) -and (Get-Item $zip).Length -eq $size)) { Start-Sleep -Milliseconds 300 }
+          if (-not (Test-Path $zip)) { Receive-Job $server; throw "没有在后台下载新版本" }
+          "后台下载完成，用时 $($sw.ElapsedMilliseconds) ms"
+          Start-Sleep -Seconds 3
+          if (Test-Path "$old/update-marker.txt") { throw "不应在关闭前替换文件" }
 
-          if (-not $p.WaitForExit(60000)) { throw "旧进程没有退出" }
-          "旧进程已退出"
-          $sw.Restart()
-          $new = $null
-          while ($null -eq $new -and $sw.ElapsedMilliseconds -lt 30000) {
-            $new = Get-Process BetterUnzip -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($old, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
-            Start-Sleep -Milliseconds 200
-          }
-          if ($null -eq $new) {
-            Get-Process BetterUnzip -ErrorAction SilentlyContinue | Format-Table Id, Path
-            "标记文件存在：$(Test-Path "$old/update-marker.txt")"
-            if (Test-Path "$old/data/error.log") { Get-Content "$old/data/error.log" }
-            throw "更新后没有重新启动"
-          }
-          "新进程已启动：$($new.Id)"
-          Start-Sleep -Seconds 6
-          $new.Refresh()
-          if ($new.HasExited) { throw "新进程启动后退出了" }
-
-          if (-not (Test-Path "$old/update-marker.txt")) { throw "新文件没有放进去" }
-          $leftover = Get-ChildItem -Recurse "$old" -Filter "*.old-update"
-          if ($leftover) { $leftover.FullName; throw "重启后旧文件应已清理" }
+          # 像用户一样关闭窗口
+          $p.CloseMainWindow() | Out-Null
+          if (-not $p.WaitForExit(60000)) { throw "关闭窗口后进程没有退出" }
+          "窗口已关闭"
+          if (-not (Test-Path "$old/update-marker.txt")) { if (Test-Path "$old/data/error.log") { Get-Content "$old/data/error.log" }; throw "关闭后新文件没有放进去" }
           if (Test-Path "$old/.update") { throw "临时文件夹应已删除" }
+          if (Test-Path $zip) { throw "下载的压缩包应已删除" }
+
+          # 再次打开：清理旧文件，设置和密码本都在
+          $env:BETTERUNZIP_UPDATE_FEED = "http://localhost:1/none.json"
+          $new = Start-Process -FilePath "$old/BetterUnzip.exe" -PassThru
+          Start-Sleep -Seconds 8
+          $new.Refresh()
+          if ($new.HasExited) { throw "更新后打不开，退出码 $($new.ExitCode)" }
+          $leftover = Get-ChildItem -Recurse "$old" -Filter "*.old-update"
+          if ($leftover) { $leftover.FullName; throw "再次打开后旧文件应已清理" }
           if (-not ((Get-Content "$old/data/passwords.json" -Raw) -match "keep-me")) { throw "密码本丢了" }
           if (-not ((Get-Content "$old/data/settings.json" -Raw) -match '"Layout":\s*"Flatten"')) { Get-Content "$old/data/settings.json"; throw "设置丢了" }
 
           Stop-Process -Id $new.Id -Force
           Stop-Job $server; Remove-Job $server -Force
           if (Test-Path "$old/data/error.log") { Get-Content "$old/data/error.log"; throw "更新过程中记录了错误" }
-          "一键更新端到端测试通过"
+          "自动更新端到端测试通过"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -323,6 +316,6 @@ jobs:
             下载 BetterUnzip-win-x64.zip，解压后直接运行 BetterUnzip.exe，不需要安装，已自带 7-Zip 和运行库。
 
             1. 程序数据保存在程序目录的 data 文件夹中。
-            2. 0.5.0 起有新版本时窗口顶部会提示，点“更新并重启”即可，设置和密码本都会保留。更早的版本请关掉程序，把新版解压到原来的文件夹并覆盖。
-            3. 旧版的密码本（password.pkl）可以在密码页点“导入”。
+            2. 0.6.0 起自动更新：后台下载，关闭窗口时替换，设置和密码本都会保留。0.5.x 会在窗口顶部提示，点“更新并重启”即可；更早的版本请关掉程序，把新版解压到原来的文件夹并覆盖。
+            3. 旧版的密码本（password.pkl）可以在“设置 > 密码本”里点“导入”。
             4. 功能说明见仓库首页的 README。

@@ -23,39 +23,56 @@ public sealed partial class SettingsPage : Page
 
     private void Build()
     {
-        Section("解压");
-        Card(
-            Hint("解压到压缩包旁边。成功后压缩包移到回收站，失败的保持不动；网络位置和 U 盘上的压缩包不会动。"),
-            LayoutChoice(),
-            Toggle("解压出的压缩包继续解压", "最多 10 层", _s.ExtractNested, v => Save(s => s.ExtractNested = v)),
-            ToggleWith("解压时跳过部分文件", "例如压缩包里夹带的广告网页", _s.FilterEnabled, v => Save(s => s.FilterEnabled = v),
-                Lines("每行一条，* 表示任意字符", _s.FilterRules, v => Save(s => s.FilterRules = v))));
+        Panel.Children.Add(Cards.GroupTitle("解压", first: true));
+        Panel.Children.Add(Cards.Card(Cards.Row("整理方式", LayoutChoice())));
+        Panel.Children.Add(ToggleCard("继续解压里面的压缩包", _s.ExtractNested, v => Save(s => s.ExtractNested = v)));
+        Panel.Children.Add(ToggleCard("跳过部分文件", _s.FilterEnabled, v => Save(s => s.FilterEnabled = v),
+            Lines(_s.FilterRules, v => Save(s => s.FilterRules = v))));
 
-        Section("自动解压");
-        Card(WatchEditor());
+        Panel.Children.Add(Cards.GroupTitle("自动解压"));
+        Panel.Children.Add(WatchEditor());
+
+        Panel.Children.Add(Cards.GroupTitle("其他"));
+        var count = Cards.Secondary();
+        void ShowCount() => count.Text = $"{Services.Passwords.Count} 个";
+        ShowCount();
+        Services.Passwords.Changed += () => DispatcherQueue.TryEnqueue(ShowCount);
+        Panel.Children.Add(Cards.Link("密码本", count, () => Services.MainWindow?.Navigate(typeof(PasswordPage))));
+        var version = Cards.Secondary();
+        void ShowVersion() => version.Text = Updates.Current == Updates.Stage.Manual
+            ? $"有新版本 {Updates.Info?.Version}" : Updates.CurrentVersion.ToString(3);
+        ShowVersion();
+        Updates.Changed += () => DispatcherQueue.TryEnqueue(ShowVersion);
+        Panel.Children.Add(Cards.Link("关于", version, () => Services.MainWindow?.Navigate(typeof(AboutPage))));
     }
 
-    /// <summary>整理方式：每个选项配一个结果示例，选中后立即更新。</summary>
-    private UIElement LayoutChoice()
+    /// <summary>选项名本身说明结果，不另加解释。</summary>
+    private static ComboBox LayoutChoice()
     {
-        var examples = new Dictionary<ExtractLayoutMode, string>
+        var options = new[] { ExtractLayoutMode.Tidy, ExtractLayoutMode.Flatten };
+        var box = new ComboBox { MinWidth = 160 };
+        box.Items.Add("保留文件夹结构");
+        box.Items.Add("全部放在一层");
+        box.SelectedIndex = Math.Max(0, Array.IndexOf(options, Services.Settings.Snapshot().Layout));
+        box.SelectionChanged += (_, _) =>
         {
-            [ExtractLayoutMode.Tidy] = "资料.zip 解压为“资料”文件夹，去掉一层套一层的空文件夹：资料/外层/中间/图片 → 资料/图片",
-            [ExtractLayoutMode.Flatten] = "资料.zip 解压为“资料”文件夹，所有文件放到同一层，不保留子文件夹，重名的自动编号",
+            if (box.SelectedIndex >= 0) Save(s => s.Layout = options[box.SelectedIndex]);
         };
-        var example = Hint(examples[_s.Layout]);
-        var choice = Choice("整理方式", new[]
+        return box;
+    }
+
+    /// <summary>开关卡片；有子选项时只在打开后显示。</summary>
+    private static Border ToggleCard(string label, bool value, Action<bool> set, UIElement? detail = null)
+    {
+        var toggle = Cards.Toggle(value);
+        var body = detail is null ? null : Cards.Body(detail);
+        if (body is not null) body.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+        toggle.Toggled += (_, _) =>
         {
-            ("整理到同名文件夹", ExtractLayoutMode.Tidy), ("平铺到同名文件夹", ExtractLayoutMode.Flatten),
-        }, _s.Layout, v =>
-        {
-            example.Text = examples[v];
-            Save(s => s.Layout = v);
-        });
-        var panel = new StackPanel { Spacing = 4 };
-        panel.Children.Add(choice);
-        panel.Children.Add(example);
-        return panel;
+            if (body is not null) body.Visibility = toggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
+            set(toggle.IsOn);
+        };
+        return Cards.Card(Cards.Row(label, toggle), body);
     }
 
     // ---------- 监视文件夹 ----------
@@ -66,10 +83,11 @@ public sealed partial class SettingsPage : Page
     private UIElement WatchEditor()
     {
         var folders = new List<string>(_s.WatchFolders);
-        var list = new StackPanel { Spacing = 6 };
-        var details = new StackPanel { Spacing = 10, Margin = new Thickness(16, 0, 0, 4) };
-        var toggle = new ToggleSwitch { IsOn = _s.WatchEnabled && folders.Count > 0, OnContent = "", OffContent = "", MinWidth = 0 };
-        details.Visibility = toggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
+        var list = new StackPanel { Spacing = 4 };
+        var toggle = Cards.Toggle(_s.WatchEnabled && folders.Count > 0);
+        var add = new Button { Content = "添加文件夹", Margin = new Thickness(0, 4, 0, 0) };
+        var body = Cards.Body(list, add);
+        body.Visibility = toggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
 
         void Apply() => Services.Watcher.Apply(Services.Settings.Snapshot());
 
@@ -78,12 +96,19 @@ public sealed partial class SettingsPage : Page
             list.Children.Clear();
             foreach (var f in folders.ToList())
             {
-                var row = new Grid { ColumnSpacing = 6 };
+                var row = new Grid { ColumnSpacing = 8 };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.Children.Add(new TextBlock { Text = f, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
-                var remove = new Button { Content = new FontIcon { Glyph = "", FontSize = 12 } };
-                ToolTipService.SetToolTip(remove, "不再监视这个文件夹");
+                // 无底色的图标按钮，右边缘和上面的开关对齐
+                var remove = new Button
+                {
+                    Style = (Style)Application.Current.Resources["IconButton"],
+                    Width = 32, Height = 32, Margin = new Thickness(0, 0, -8, 0),
+                    Content = new FontIcon { Glyph = "\uE711", FontSize = 12 },
+                };
+                ToolTipService.SetToolTip(remove, "移除");
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(remove, "移除");
                 remove.Click += (_, _) =>
                 {
                     folders.Remove(f);
@@ -97,6 +122,7 @@ public sealed partial class SettingsPage : Page
                 row.Children.Add(remove);
                 list.Children.Add(row);
             }
+            list.Visibility = folders.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         // 选择框里可以按住 Ctrl 一次选多个文件夹
@@ -105,11 +131,11 @@ public sealed partial class SettingsPage : Page
             IReadOnlyList<string> picked;
             try
             {
-                picked = await Pickers.PickFoldersAsync("选择要监视的文件夹（可按住 Ctrl 多选）");
+                picked = await Pickers.PickFoldersAsync("选择要监视的文件夹");
             }
             catch (Exception ex)
             {
-                Services.Report(ex, "无法打开文件夹选择框，已记录到日志");
+                Services.Report(ex, "无法打开选择框");
                 return false;
             }
             if (picked.Count == 0) return false;
@@ -120,6 +146,7 @@ public sealed partial class SettingsPage : Page
             return true;
         }
 
+        // 打开开关时还没有文件夹，直接弹出选择框；取消就把开关关回去
         toggle.Toggled += async (_, _) =>
         {
             if (toggle.IsOn && folders.Count == 0 && !await AddFolderAsync())
@@ -127,99 +154,23 @@ public sealed partial class SettingsPage : Page
                 toggle.IsOn = false;
                 return;
             }
-            details.Visibility = toggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
+            body.Visibility = toggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
             Save(s => s.WatchEnabled = toggle.IsOn);
             Apply();
         };
+        add.Click += async (_, _) => { if (await AddFolderAsync()) Apply(); };
 
         Render();
-        var add = new Button { Content = "添加文件夹" };
-        add.Click += async (_, _) => { if (await AddFolderAsync()) Apply(); };
-        details.Children.Add(list);
-        details.Children.Add(add);
-
-        var panel = new StackPanel { Spacing = 8 };
-        panel.Children.Add(Labeled("监视文件夹", "新文件下载或复制完成后自动解压，里面各级子文件夹也会监视，例如监视“下载”文件夹", toggle));
-        panel.Children.Add(details);
-        return panel;
-    }
-
-    // ---------- 控件工厂 ----------
-
-    private void Section(string title) =>
-        Panel.Children.Add(new TextBlock { Text = title, Style = (Style)Application.Current.Resources["SectionTitle"] });
-
-    private void Card(params UIElement[] rows)
-    {
-        var stack = new StackPanel { Spacing = 12 };
-        foreach (var r in rows) stack.Children.Add(r);
-        Panel.Children.Add(new Border { Style = (Style)Application.Current.Resources["CardBorder"], Child = stack });
-    }
-
-    private static TextBlock Hint(string text) =>
-        new() { Text = text, Style = (Style)Application.Current.Resources["HintText"] };
-
-    private static UIElement Labeled(string header, string? hint, FrameworkElement control)
-    {
-        var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        texts.Children.Add(new TextBlock { Text = header, TextWrapping = TextWrapping.Wrap });
-        if (!string.IsNullOrEmpty(hint)) texts.Children.Add(Hint(hint));
-        var grid = new Grid { ColumnSpacing = 12 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        grid.Children.Add(texts);
-        control.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(control, 1);
-        grid.Children.Add(control);
-        return grid;
-    }
-
-    private static UIElement Toggle(string header, string? hint, bool value, Action<bool> set)
-    {
-        var t = new ToggleSwitch { IsOn = value, OnContent = "", OffContent = "", MinWidth = 0 };
-        t.Toggled += (_, _) => set(t.IsOn);
-        return Labeled(header, hint, t);
-    }
-
-    /// <summary>开关加上只在打开时显示的子选项。</summary>
-    private static UIElement ToggleWith(string header, string? hint, bool value, Action<bool> set, params UIElement[] details)
-    {
-        var detailPanel = new StackPanel
-        {
-            Spacing = 10,
-            Margin = new Thickness(16, 0, 0, 4),
-            Visibility = value ? Visibility.Visible : Visibility.Collapsed,
-        };
-        foreach (var d in details) detailPanel.Children.Add(d);
-        var panel = new StackPanel { Spacing = 8 };
-        panel.Children.Add(Toggle(header, hint, value, v =>
-        {
-            detailPanel.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
-            set(v);
-        }));
-        panel.Children.Add(detailPanel);
-        return panel;
-    }
-
-    private static UIElement Choice<T>(string header, (string Label, T Value)[] options, T value, Action<T> set)
-    {
-        var box = new ComboBox { MinWidth = 180 };
-        foreach (var o in options) box.Items.Add(o.Label);
-        var index = Array.FindIndex(options, o => EqualityComparer<T>.Default.Equals(o.Value, value));
-        box.SelectedIndex = index < 0 ? 0 : index;
-        box.SelectionChanged += (_, _) =>
-        {
-            if (box.SelectedIndex >= 0) set(options[box.SelectedIndex].Value);
-        };
-        return Labeled(header, null, box);
+        return Cards.Card(Cards.Row("监视文件夹", toggle), body);
     }
 
     /// <summary>多行规则：停止输入半秒后自动保存，不依赖失去焦点，直接关窗口也不会丢。</summary>
-    private UIElement Lines(string hint, List<string> value, Action<List<string>> set)
+    private UIElement Lines(List<string> value, Action<List<string>> set)
     {
         var box = new TextBox
         {
-            Text = string.Join("\r", value), AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap, Height = 110,
+            Text = string.Join("\r", value), AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap, Height = 112,
+            PlaceholderText = "每行一条，如 *.url",
             FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
         };
         ScrollViewer.SetVerticalScrollBarVisibility(box, ScrollBarVisibility.Auto);
@@ -231,9 +182,6 @@ public sealed partial class SettingsPage : Page
         timer.Tick += (_, _) => Commit();
         box.TextChanged += (_, _) => { timer.Stop(); timer.Start(); };
         box.LostFocus += (_, _) => { timer.Stop(); Commit(); };
-        var panel = new StackPanel { Spacing = 6 };
-        panel.Children.Add(Hint(hint));
-        panel.Children.Add(box);
-        return panel;
+        return box;
     }
 }

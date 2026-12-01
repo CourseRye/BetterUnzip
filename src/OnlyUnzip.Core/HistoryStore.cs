@@ -78,6 +78,25 @@ public sealed class HistoryStore
         }
     }
 
+    /// <summary>只留最新的 count 条，其余从磁盘上删掉。</summary>
+    public void KeepLatest(int count)
+    {
+        lock (_lock)
+        {
+            var all = All();
+            if (all.Count <= count) return;
+            var keep = all.Take(count).ToList();
+            foreach (var file in Directory.GetFiles(_dir, "*.jsonl")) File.Delete(file);
+            foreach (var group in Enumerable.Reverse(keep).GroupBy(r => r.Time.ToString("yyyy-MM-dd")))
+            {
+                var sb = new StringBuilder();
+                foreach (var r in group) sb.Append(JsonSerializer.Serialize(r, Compact)).Append('\n');
+                File.WriteAllText(Path.Combine(_dir, group.Key + ".jsonl"), sb.ToString(), new UTF8Encoding(false));
+            }
+            _cache = keep;
+        }
+    }
+
     /// <summary>保持倒序插入；新记录几乎总是最新的，通常直接放在最前面。</summary>
     private static void Insert(List<HistoryRecord> list, HistoryRecord record)
     {

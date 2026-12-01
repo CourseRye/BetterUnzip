@@ -8,20 +8,56 @@
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
-            <Style x:Key="SectionTitle" TargetType="TextBlock" BasedOn="{StaticResource SubtitleTextBlockStyle}">
-                <Setter Property="Margin" Value="0,16,0,8" />
-            </Style>
-            <Style x:Key="HintText" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
+
+            <!--
+            界面规范：
+            文字只用两种大小：14（正文，CaptionText 以外的默认值）和 12（次要信息）；层级靠字重和颜色区分。
+            间距都是 4 的倍数；页面左右边距 16。
+            线条一律 0.5；卡片圆角 8，卡片内的控件圆角 4。
+            -->
+
+            <!-- 12，次要信息 -->
+            <Style x:Key="SecondaryText" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
                 <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
-                <Setter Property="TextWrapping" Value="Wrap" />
             </Style>
-            <Style x:Key="CardBorder" TargetType="Border">
+            <!-- 14，分组标题 -->
+            <Style x:Key="GroupTitle" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
+                <Setter Property="Margin" Value="0,24,0,8" />
+            </Style>
+            <Style x:Key="Card" TargetType="Border">
                 <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
                 <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
-                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="BorderThickness" Value="0.5" />
                 <Setter Property="CornerRadius" Value="8" />
-                <Setter Property="Padding" Value="16,12" />
-                <Setter Property="Margin" Value="0,0,0,8" />
+            </Style>
+            <!-- 整张卡片都能点的设置项 -->
+            <Style x:Key="CardButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="0.5" />
+                <Setter Property="CornerRadius" Value="8" />
+                <Setter Property="Padding" Value="16,0" />
+                <Setter Property="MinHeight" Value="56" />
+                <Setter Property="HorizontalAlignment" Value="Stretch" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            </Style>
+            <!-- 没有底色的图标按钮：标题栏、列表行里用 -->
+            <Style x:Key="IconButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Width" Value="40" />
+                <Setter Property="Height" Value="40" />
+                <Setter Property="Padding" Value="0" />
+            </Style>
+            <Style TargetType="InfoBar">
+                <Setter Property="BorderThickness" Value="0.5" />
+            </Style>
+            <!-- 列表左右各伸出 12，悬停底色伸出去，文字仍和页面内容对齐 -->
+            <Style x:Key="FlushItem" TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                <Setter Property="Padding" Value="12,0" />
+                <Setter Property="Margin" Value="0" />
+                <Setter Property="MinHeight" Value="40" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             </Style>
         </ResourceDictionary>
     </Application.Resources>

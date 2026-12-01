@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -13,26 +14,28 @@ namespace OnlyUnzip.App;
 
 public sealed partial class MainWindow : Window
 {
-    private readonly Dictionary<string, Type> _pages = new()
+    private static readonly Dictionary<Type, string> Titles = new()
     {
-        ["home"] = typeof(HomePage),
-        ["password"] = typeof(PasswordPage),
-        ["history"] = typeof(HistoryPage),
-        ["settings"] = typeof(SettingsPage),
-        ["about"] = typeof(AboutPage),
+        [typeof(HomePage)] = "BetterUnzip",
+        [typeof(SettingsPage)] = "设置",
+        [typeof(PasswordPage)] = "密码本",
+        [typeof(AboutPage)] = "关于",
     };
+
+    private bool _closing;
 
     public MainWindow()
     {
         InitializeComponent();
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
+        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
         SetTitleBar(AppTitleBar);
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"));
 
         var s = Services.Settings.Snapshot();
         AppWindow.Resize(new SizeInt32(Math.Max(420, s.WindowWidth), Math.Max(480, s.WindowHeight)));
-        AppWindow.Closing += (_, _) => SaveWindowSize();
+        AppWindow.Closing += OnClosing;
 
         ContentFrame.Navigate(typeof(HomePage));
 
@@ -43,70 +46,73 @@ public sealed partial class MainWindow : Window
             GlobalProgress.Visibility = Visibility.Collapsed;
             Notifications.NotifyIfInBackground(this, summary);
         });
-
-        Updates.Changed += ShowUpdate;
-        if (Program.JustUpdated) ShowInfo($"已更新到版本 {Updates.CurrentVersion}，设置和密码本都已保留", InfoBarSeverity.Success);
     }
 
-    // ---------- 更新 ----------
-
-    private bool _updateDismissed;
-
-    private void ShowUpdate()
+    /// <summary>关闭窗口时顺手装好已经下载的新版本：先藏起窗口，替换完文件再退出，下次打开就是新版。</summary>
+    private async void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        var info = Updates.Info;
-        UpdateProgress.Visibility = Visibility.Collapsed;
-        UpdateButton.Visibility = Visibility.Visible;
-        UpdateButton.IsEnabled = true;
-        UpdateBar.IsClosable = true;
-        UpdateBar.Severity = InfoBarSeverity.Informational;
-        UpdateBar.Title = info is null ? "" : $"新版本 {info.Version}";
-        switch (Updates.Current)
-        {
-            case Updates.Stage.Available when !_updateDismissed:
-                UpdateBar.Message = Updates.CanInstall
-                    ? "只替换程序文件，设置、密码本和历史都会保留"
-                    : "程序所在的文件夹不能直接写入，请到发布页下载新版";
-                UpdateButton.Content = Updates.CanInstall ? "更新并重启" : "前往下载";
-                break;
-            case Updates.Stage.Downloading:
-                UpdateBar.Message = $"正在下载 {Updates.Progress:P0}";
-                UpdateProgress.Value = Updates.Progress;
-                UpdateProgress.Visibility = Visibility.Visible;
-                UpdateButton.Visibility = Visibility.Collapsed;
-                UpdateBar.IsClosable = false;
-                break;
-            case Updates.Stage.WaitingForIdle:
-                UpdateBar.Message = "新版本已装好，当前解压完成后自动重启";
-                UpdateButton.Visibility = Visibility.Collapsed;
-                UpdateBar.IsClosable = false;
-                break;
-            case Updates.Stage.Restarting:
-                UpdateBar.Message = "正在重启…";
-                UpdateButton.Visibility = Visibility.Collapsed;
-                UpdateBar.IsClosable = false;
-                break;
-            case Updates.Stage.Failed:
-                UpdateBar.Severity = InfoBarSeverity.Warning;
-                UpdateBar.Message = "更新没有完成，当前版本不受影响，可以到发布页手动下载";
-                UpdateButton.Content = "前往下载";
-                break;
-            default:
-                UpdateBar.IsOpen = false;
-                return;
-        }
-        UpdateBar.IsOpen = true;
+        if (_closing) return;
+        SaveWindowSize();
+        if (Updates.Current != Updates.Stage.Ready) return;
+        args.Cancel = true;
+        _closing = true;
+        sender.Hide();
+        await Updates.InstallOnExitAsync();
+        Close();
     }
 
-    private void UpdateButton_Click(object sender, RoutedEventArgs e)
+    // ---------- 页面 ----------
+
+    public void Navigate(Type page)
     {
-        if (Updates.Current == Updates.Stage.Failed) Updates.OpenReleasePage();
-        else Updates.Install();
+        if (ContentFrame.CurrentSourcePageType != page) ContentFrame.Navigate(page);
     }
 
-    private void UpdateBar_CloseButtonClick(InfoBar sender, object args) => _updateDismissed = true;
+    public void NavigateHome()
+    {
+        while (ContentFrame.CanGoBack) ContentFrame.GoBack();
+    }
+
+    private void Settings_Click(object sender, RoutedEventArgs e) => Navigate(typeof(SettingsPage));
+
+    private void Back_Click(object sender, RoutedEventArgs e)
+    {
+        if (ContentFrame.CanGoBack) ContentFrame.GoBack();
+    }
 
     private void GlobalProgress_Tapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e) => NavigateHome();
+
+    private void ContentFrame_Navigated(object sender, Microsoft.UI.Xaml.Navigation.NavigationEventArgs e)
+    {
+        var home = e.SourcePageType == typeof(HomePage);
+        TitleText.Text = Titles.GetValueOrDefault(e.SourcePageType, "BetterUnzip");
+        AppIcon.Visibility = home ? Visibility.Visible : Visibility.Collapsed;
+        BackButton.Visibility = home ? Visibility.Collapsed : Visibility.Visible;
+        SettingsButton.Visibility = home ? Visibility.Visible : Visibility.Collapsed;
+        GlobalInfo.IsOpen = false;
+        DispatcherQueue.TryEnqueue(UpdateTitleBarRegions);
+    }
+
+    // ---------- 标题栏 ----------
+
+    private void AppTitleBar_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateTitleBarRegions();
+
+    /// <summary>让开系统的最小化、关闭按钮；标题栏上的按钮要能点，不被当成拖动区域。</summary>
+    private void UpdateTitleBarRegions()
+    {
+        if (AppTitleBar.XamlRoot is not { } root) return;
+        var scale = root.RasterizationScale;
+        AppTitleBar.Margin = new Thickness(0, 0, AppWindow.TitleBar.RightInset / scale, 0);
+        var rects = new List<RectInt32>();
+        foreach (var b in new FrameworkElement[] { BackButton, SettingsButton })
+        {
+            if (b.Visibility != Visibility.Visible || b.ActualWidth == 0) continue;
+            var r = b.TransformToVisual(null).TransformBounds(new Windows.Foundation.Rect(0, 0, b.ActualWidth, b.ActualHeight));
+            rects.Add(new RectInt32((int)Math.Round(r.X * scale), (int)Math.Round(r.Y * scale),
+                (int)Math.Round(r.Width * scale), (int)Math.Round(r.Height * scale)));
+        }
+        InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough, rects.ToArray());
+    }
 
     /// <summary>窗口当前是否在前台。</summary>
     public bool IsForeground => GetForegroundWindow() == Handle;
@@ -121,18 +127,6 @@ public sealed partial class MainWindow : Window
         });
     }
 
-    private void Nav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
-    {
-        if (args.SelectedItemContainer?.Tag is string tag && _pages.TryGetValue(tag, out var type) &&
-            ContentFrame.CurrentSourcePageType != type)
-            ContentFrame.Navigate(type);
-    }
-
-    public void NavigateHome()
-    {
-        Nav.SelectedItem = Nav.MenuItems[0];
-    }
-
     // ---------- 拖放：拖到窗口任意位置都交给任务引擎，任务进行中也可以继续拖入 ----------
 
     private void Root_DragOver(object sender, DragEventArgs e)
@@ -141,7 +135,7 @@ public sealed partial class MainWindow : Window
         var busy = Services.Engine.IsBusy;
         if (DropOverlay.Visibility != Visibility.Visible)
         {
-            DropOverlayHint.Text = busy ? "排在当前任务之后，解压到压缩包旁边" : "解压到压缩包旁边，成功后压缩包移到回收站";
+            DropOverlayText.Text = busy ? "松开后排队解压" : "松开即解压";
             DropOverlay.Visibility = Visibility.Visible;
         }
         e.AcceptedOperation = DataPackageOperation.Copy;
