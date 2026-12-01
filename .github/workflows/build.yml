@@ -113,6 +113,20 @@ jobs:
             [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
             [DllImport("user32.dll")] static extern void mouse_event(uint f, uint x, uint y, uint d, IntPtr e);
             public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(100); mouse_event(2, 0, 0, 0, IntPtr.Zero); mouse_event(4, 0, 0, 0, IntPtr.Zero); }
+            delegate bool EnumProc(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            public static string[] Windows(int pid) {
+              var list = new System.Collections.Generic.List<string>();
+              EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
+                if (p == pid) { var c = new System.Text.StringBuilder(256); var t = new System.Text.StringBuilder(256);
+                  GetClassName(h, c, 256); GetWindowText(h, t, 256); list.Add(c + " | " + t + " | visible=" + IsWindowVisible(h)); }
+                return true; }, IntPtr.Zero);
+              return list.ToArray();
+            }
           }
           "@
           $AE = [System.Windows.Automation.AutomationElement]
@@ -132,6 +146,9 @@ jobs:
             $dlg = $null; $t = [Diagnostics.Stopwatch]::StartNew()
             while ($null -eq $dlg -and $t.ElapsedMilliseconds -lt 15000) { $dlg = $AE::RootElement.FindFirst($TS::Children, $both); Start-Sleep -Milliseconds 300 }
             if ($null -eq $dlg) {
+              "按钮位置 $($b.X),$($b.Y) $($b.Width)x$($b.Height)，窗口 $($r.L),$($r.T)-$($r.R),$($r.B)"
+              "程序的窗口："; [Mouse]::Windows($p.Id)
+              Shot "after-click-$label"
               if (Test-Path "$app/data/error.log") { Get-Content "$app/data/error.log" }
               throw "点「$label」后没有弹出选择框"
             }
