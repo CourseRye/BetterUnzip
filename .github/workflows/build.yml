@@ -119,6 +119,14 @@ jobs:
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
             [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            public static IntPtr FindDialog(int pid) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
+                if (p == pid && IsWindowVisible(h)) { var c = new System.Text.StringBuilder(256); GetClassName(h, c, 256);
+                  if (c.ToString() == "#32770") { found = h; return false; } }
+                return true; }, IntPtr.Zero);
+              return found;
+            }
             public static string[] Windows(int pid) {
               var list = new System.Collections.Generic.List<string>();
               EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
@@ -144,7 +152,10 @@ jobs:
             $classCond = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, "#32770")
             $both = New-Object System.Windows.Automation.AndCondition($procCond, $classCond)
             $dlg = $null; $t = [Diagnostics.Stopwatch]::StartNew()
-            while ($null -eq $dlg -and $t.ElapsedMilliseconds -lt 15000) { $dlg = $AE::RootElement.FindFirst($TS::Children, $both); Start-Sleep -Milliseconds 300 }
+            while ($null -eq $dlg -and $t.ElapsedMilliseconds -lt 15000) {
+              $dh = [Mouse]::FindDialog($p.Id)
+              if ($dh -ne [IntPtr]::Zero) { $dlg = $AE::FromHandle($dh) } else { Start-Sleep -Milliseconds 300 }
+            }
             if ($null -eq $dlg) {
               "按钮位置 $($b.X),$($b.Y) $($b.Width)x$($b.Height)，窗口 $($r.L),$($r.T)-$($r.R),$($r.B)"
               "程序的窗口："; [Mouse]::Windows($p.Id)
