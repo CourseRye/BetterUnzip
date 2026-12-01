@@ -92,6 +92,7 @@ public sealed partial class HomePage : Page
     private void SyncPasswords()
     {
         Services.Engine.TempPasswords = _passwords.ToList();
+        PasswordChips.Visibility = _passwords.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     // ---------- 选择文件 ----------
@@ -108,6 +109,7 @@ public sealed partial class HomePage : Page
     {
         _total = _index = 0;
         SummaryBar.IsOpen = false;
+        SummaryBar.Visibility = Visibility.Collapsed;
         SummaryBar.ActionButton = null;
         DropZone.Visibility = Visibility.Collapsed;
         ProgressPanel.Visibility = Visibility.Visible;
@@ -150,6 +152,7 @@ public sealed partial class HomePage : Page
         resume.Click += (_, _) =>
         {
             SummaryBar.IsOpen = false;
+        SummaryBar.Visibility = Visibility.Collapsed;
             Services.Engine.Enqueue(remaining, TaskSource.User, ArchiveMode.Extract);
         };
         SummaryBar.ActionButton = resume;
@@ -159,8 +162,11 @@ public sealed partial class HomePage : Page
     {
         SummaryBar.Message = message;
         SummaryBar.Severity = severity;
+        SummaryBar.Visibility = Visibility.Visible;
         SummaryBar.IsOpen = true;
     }
+
+    private void SummaryBar_Closed(InfoBar sender, InfoBarClosedEventArgs args) => sender.Visibility = Visibility.Collapsed;
 
     private void Stop_Click(object sender, RoutedEventArgs e)
     {
@@ -226,6 +232,7 @@ public sealed partial class HomePage : Page
         retry.Insert(0, row);
         foreach (var r in retry) _results.Remove(r);
         SummaryBar.IsOpen = false;
+        SummaryBar.Visibility = Visibility.Collapsed;
         Services.Engine.Enqueue(retry.Select(r => r.FilePath).ToList(), TaskSource.User, ArchiveMode.Extract);
     }
 }
