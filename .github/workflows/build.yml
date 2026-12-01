@@ -164,11 +164,15 @@ jobs:
               throw "点「$label」后没有弹出选择框"
             }
             "「$label」弹出了选择框：$($dlg.Current.Name)"
-            $edit = $dlg.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition((ById "1148"), (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)))))
-            if ($null -eq $edit) { throw "选择框里找不到文件名输入框" }
-            $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($path)
-            $ok = $dlg.FindFirst($TS::Descendants, (ById "1"))
-            $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            # 像人一样操作：选择框打开时光标就在文件名框里，直接输入路径再按回车
+            [Win]::SetForegroundWindow($dh) | Out-Null
+            Start-Sleep -Milliseconds 800
+            [System.Windows.Forms.SendKeys]::SendWait($path)
+            Start-Sleep -Milliseconds 300
+            [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+            $t.Restart()
+            while ([Mouse]::FindDialog($p.Id) -ne [IntPtr]::Zero -and $t.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 300 }
+            if ([Mouse]::FindDialog($p.Id) -ne [IntPtr]::Zero) { Shot "dialog-stuck-$label"; throw "按回车后选择框没有关闭" }
             Start-Sleep -Seconds 2
           }
           Nav "密码"; Start-Sleep -Seconds 1
