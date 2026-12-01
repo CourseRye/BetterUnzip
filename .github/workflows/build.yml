@@ -107,6 +107,14 @@ jobs:
           Nav "历史"; Shot "history"
 
           # 导入、导出密码：点按钮应弹出系统选择框，填入路径确认后真正导入或导出
+          Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          public static class Mouse {
+            [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] static extern void mouse_event(uint f, uint x, uint y, uint d, IntPtr e);
+            public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(100); mouse_event(2, 0, 0, 0, IntPtr.Zero); mouse_event(4, 0, 0, 0, IntPtr.Zero); }
+          }
+          "@
           $AE = [System.Windows.Automation.AutomationElement]
           $TS = [System.Windows.Automation.TreeScope]
           function ByName($name) { New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name) }
@@ -114,8 +122,10 @@ jobs:
           function UseDialog($label, $path) {
             $btn = $root.FindFirst($TS::Descendants, (ByName $label))
             if ($null -eq $btn) { throw "找不到按钮 $label" }
-            # 选择框是模态的，点击放到另一个线程，避免这里一直等着
-            $job = Start-ThreadJob -ArgumentList $btn -ScriptBlock { param($b) $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+            # 用真实的鼠标点击：UI 自动化的 Invoke 会让程序停在自动化调用里，弹出的模态框之后就查不到了
+            [Win]::SetForegroundWindow($h) | Out-Null
+            $b = $btn.Current.BoundingRectangle
+            [Mouse]::Click([int]($b.X + $b.Width / 2), [int]($b.Y + $b.Height / 2))
             $procCond = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $p.Id)
             $classCond = New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, "#32770")
             $both = New-Object System.Windows.Automation.AndCondition($procCond, $classCond)
@@ -131,8 +141,6 @@ jobs:
             $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($path)
             $ok = $dlg.FindFirst($TS::Descendants, (ById "1"))
             $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-            Wait-Job $job -Timeout 15 | Out-Null
-            Remove-Job $job -Force
             Start-Sleep -Seconds 2
           }
           Nav "密码"; Start-Sleep -Seconds 1
