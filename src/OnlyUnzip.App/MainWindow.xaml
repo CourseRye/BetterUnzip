@@ -27,7 +27,17 @@
         <ProgressBar x:Name="GlobalProgress" Grid.Row="0" VerticalAlignment="Bottom" IsIndeterminate="True"
                      Visibility="Collapsed" Tapped="GlobalProgress_Tapped" />
 
-        <InfoBar x:Name="GlobalInfo" Grid.Row="1" IsOpen="False" Margin="12,0,12,4" />
+        <StackPanel Grid.Row="1">
+            <!-- 有新版本时出现：点一下下载、替换、重启 -->
+            <InfoBar x:Name="UpdateBar" IsOpen="False" Margin="12,0,12,4" Severity="Informational"
+                     CloseButtonClick="UpdateBar_CloseButtonClick">
+                <InfoBar.ActionButton>
+                    <Button x:Name="UpdateButton" Click="UpdateButton_Click" />
+                </InfoBar.ActionButton>
+                <ProgressBar x:Name="UpdateProgress" Margin="0,0,0,12" Maximum="1" Visibility="Collapsed" />
+            </InfoBar>
+            <InfoBar x:Name="GlobalInfo" IsOpen="False" Margin="12,0,12,4" />
+        </StackPanel>
 
         <NavigationView x:Name="Nav" Grid.Row="2"
                         PaneDisplayMode="LeftCompact"

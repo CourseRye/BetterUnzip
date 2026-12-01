@@ -45,7 +45,68 @@ public sealed partial class MainWindow : Window
             GlobalProgress.Visibility = Visibility.Collapsed;
             Notifications.NotifyIfInBackground(this, summary);
         });
+
+        Updates.Changed += ShowUpdate;
+        if (Program.JustUpdated) ShowInfo($"已更新到版本 {Updates.CurrentVersion}，设置和密码本都已保留", InfoBarSeverity.Success);
     }
+
+    // ---------- 更新 ----------
+
+    private bool _updateDismissed;
+
+    private void ShowUpdate()
+    {
+        var info = Updates.Info;
+        UpdateProgress.Visibility = Visibility.Collapsed;
+        UpdateButton.Visibility = Visibility.Visible;
+        UpdateButton.IsEnabled = true;
+        UpdateBar.IsClosable = true;
+        UpdateBar.Severity = InfoBarSeverity.Informational;
+        UpdateBar.Title = info is null ? "" : $"新版本 {info.Version}";
+        switch (Updates.Current)
+        {
+            case Updates.Stage.Available when !_updateDismissed:
+                UpdateBar.Message = Updates.CanInstall
+                    ? "只替换程序文件，设置、密码本和历史都会保留"
+                    : "程序所在的文件夹不能直接写入，请到发布页下载新版";
+                UpdateButton.Content = Updates.CanInstall ? "更新并重启" : "前往下载";
+                break;
+            case Updates.Stage.Downloading:
+                UpdateBar.Message = $"正在下载 {Updates.Progress:P0}";
+                UpdateProgress.Value = Updates.Progress;
+                UpdateProgress.Visibility = Visibility.Visible;
+                UpdateButton.Visibility = Visibility.Collapsed;
+                UpdateBar.IsClosable = false;
+                break;
+            case Updates.Stage.WaitingForIdle:
+                UpdateBar.Message = "新版本已装好，当前解压完成后自动重启";
+                UpdateButton.Visibility = Visibility.Collapsed;
+                UpdateBar.IsClosable = false;
+                break;
+            case Updates.Stage.Restarting:
+                UpdateBar.Message = "正在重启…";
+                UpdateButton.Visibility = Visibility.Collapsed;
+                UpdateBar.IsClosable = false;
+                break;
+            case Updates.Stage.Failed:
+                UpdateBar.Severity = InfoBarSeverity.Warning;
+                UpdateBar.Message = "更新没有完成，当前版本不受影响，可以到发布页手动下载";
+                UpdateButton.Content = "前往下载";
+                break;
+            default:
+                UpdateBar.IsOpen = false;
+                return;
+        }
+        UpdateBar.IsOpen = true;
+    }
+
+    private void UpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (Updates.Current == Updates.Stage.Failed) Updates.OpenReleasePage();
+        else Updates.Install();
+    }
+
+    private void UpdateBar_CloseButtonClick(InfoBar sender, object args) => _updateDismissed = true;
 
     private void ApplySettings(AppSettings s)
     {
@@ -65,7 +126,7 @@ public sealed partial class MainWindow : Window
     /// <summary>窗口当前是否在前台。</summary>
     public bool IsForeground => GetForegroundWindow() == Handle;
 
-    private void SaveWindowSize()
+    public void SaveWindowSize()
     {
         var size = AppWindow.Size;
         Services.Settings.Update(s =>

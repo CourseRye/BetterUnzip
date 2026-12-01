@@ -7,6 +7,10 @@
         <StackPanel Padding="24,8,24,24" Spacing="12" MaxWidth="640" HorizontalAlignment="Left">
             <TextBlock Text="BetterUnzip" Style="{StaticResource TitleTextBlockStyle}" />
             <TextBlock x:Name="VersionText" Style="{StaticResource HintText}" />
+            <StackPanel x:Name="UpdatePanel" Orientation="Horizontal" Spacing="12" Visibility="Collapsed">
+                <TextBlock x:Name="UpdateText" VerticalAlignment="Center" Style="{StaticResource HintText}" />
+                <Button x:Name="UpdateButton" Click="Update_Click" Visibility="Collapsed" />
+            </StackPanel>
             <Border Style="{StaticResource CardBorder}">
                 <StackPanel Spacing="6">
                     <TextBlock Text="数据" Style="{StaticResource BodyStrongTextBlockStyle}" />

@@ -36,5 +36,6 @@ public partial class App : Application
             if (paths.Count > 0) Services.Engine.Enqueue(paths, TaskSource.CommandLine, ArchiveMode.Extract);
         });
         if (_startupPaths.Count > 0) Services.Engine.Enqueue(_startupPaths, TaskSource.CommandLine, ArchiveMode.Extract);
+        Updates.Start();
     }
 }

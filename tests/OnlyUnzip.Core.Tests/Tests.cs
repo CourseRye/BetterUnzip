@@ -746,4 +746,205 @@ public sealed class Tests
         var line = SevenZipClient.BuildWindowsCommandLine(new[] { "x", "-pa b", "--", @"C:\a b\c.7z", "-oD:\\out" });
         Eq("x \"-pa b\" -- \"C:\\a b\\c.7z\" -oD:\\out", line);
     }
+
+    // ---------- 一键更新 ----------
+
+    private static string ReleaseJson(string tag, string asset = Updater.AssetName, bool prerelease = false,
+        string? digest = null) =>
+        "{\"tag_name\":\"" + tag + "\",\"prerelease\":" + (prerelease ? "true" : "false") +
+        ",\"html_url\":\"https://example.com/r\",\"assets\":[{\"name\":\"other.txt\",\"browser_download_url\":\"https://x/o\",\"size\":1}," +
+        "{\"name\":\"" + asset + "\",\"browser_download_url\":\"https://x/z\",\"size\":123" +
+        (digest is null ? "" : ",\"digest\":\"" + digest + "\"") + "}]}";
+
+    public void T_Update_ParseRelease()
+    {
+        var current = new Version(0, 4, 0, 0);
+        var info = Updater.ParseRelease(ReleaseJson("v0.5.0", digest: "sha256:ABCDEF"), current);
+        True(info is not null, "有新版本时应返回");
+        Eq(new Version(0, 5, 0), info!.Version);
+        Eq("https://x/z", info.DownloadUrl);
+        Eq(123L, info.Size);
+        Eq("abcdef", info.Sha256);
+        Eq("https://example.com/r", info.PageUrl);
+        True(Updater.ParseRelease(ReleaseJson("v0.4.0"), current) is null, "同一版本不算新版本");
+        True(Updater.ParseRelease(ReleaseJson("v0.4"), current) is null, "v0.4 等于 0.4.0");
+        True(Updater.ParseRelease(ReleaseJson("v0.3.9"), current) is null, "旧版本不算新版本");
+        True(Updater.ParseRelease(ReleaseJson("v0.5.0", prerelease: true), current) is null, "预发布版不提示");
+        True(Updater.ParseRelease(ReleaseJson("v0.5.0", asset: "x.zip"), current) is null, "没有发布包时不提示");
+        True(Updater.ParseRelease(ReleaseJson("nightly"), current) is null, "不是版本号时不提示");
+        Eq(new Version(0, 10, 0), Updater.ParseRelease(ReleaseJson("v0.10.0"), new Version(0, 9, 1))!.Version, "按数字比较");
+    }
+
+    public void T_Update_VerifyRejectsBrokenDownload()
+    {
+        var file = WriteFile("dl.zip", "12345");
+        var ok = new UpdateInfo(new Version(1, 0, 0), "", "", 5,
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("12345"))).ToLowerInvariant());
+        Updater.Verify(file, ok);
+        var threw = false;
+        try { Updater.Verify(file, ok with { Size = 6 }); }
+        catch (InvalidDataException) { threw = true; }
+        True(threw, "大小不对应报错");
+        True(!File.Exists(file), "不完整的下载应删掉");
+        file = WriteFile("dl2.zip", "12345");
+        threw = false;
+        try { Updater.Verify(file, ok with { Sha256 = new string('0', 64) }); }
+        catch (InvalidDataException) { threw = true; }
+        True(threw, "SHA-256 不对应报错");
+    }
+
+    /// <summary>做一个发布包：files 的键是包内相对路径。</summary>
+    private string MakePackage(string name, Dictionary<string, string> files)
+    {
+        var src = Path.Combine(_work, name + "-src");
+        foreach (var (rel, content) in files)
+        {
+            var path = Path.Combine(src, rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, content);
+        }
+        var zip = Path.Combine(_work, name + ".zip");
+        System.IO.Compression.ZipFile.CreateFromDirectory(src, zip);
+        return zip;
+    }
+
+    private string MakeInstalledApp()
+    {
+        var app = Path.Combine(_work, "app");
+        foreach (var (rel, content) in new Dictionary<string, string>
+                 {
+                     ["BetterUnzip.exe"] = "old exe",
+                     ["a.dll"] = "old a",
+                     ["7-Zip/7z.dll"] = "old 7z",
+                     ["only-in-old.txt"] = "old only",
+                     ["data/settings.json"] = "my settings",
+                     ["data/passwords.json"] = "my passwords",
+                 })
+        {
+            var path = Path.Combine(app, rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, content);
+        }
+        return app;
+    }
+
+    private static string Read(string dir, string rel) => File.ReadAllText(Path.Combine(dir, rel));
+
+    public void T_Update_ApplyKeepsData()
+    {
+        var app = MakeInstalledApp();
+        var zip = MakePackage("new", new()
+        {
+            ["BetterUnzip.exe"] = "new exe",
+            ["a.dll"] = "new a",
+            ["7-Zip/7z.dll"] = "new 7z",
+            ["Assets/new.ico"] = "new file",
+            ["data/settings.json"] = "包里的 data 不应覆盖用户数据",
+        });
+        Updater.Apply(zip, app);
+        Eq("new exe", Read(app, "BetterUnzip.exe"));
+        Eq("new a", Read(app, "a.dll"));
+        Eq("new 7z", Read(app, "7-Zip/7z.dll"));
+        Eq("new file", Read(app, "Assets/new.ico"));
+        Eq("my settings", Read(app, "data/settings.json"), "设置");
+        Eq("my passwords", Read(app, "data/passwords.json"), "密码本");
+        Eq("old only", Read(app, "only-in-old.txt"), "新版没有的文件保留不动");
+        True(!Directory.Exists(Path.Combine(app, ".update")), "临时解压的文件夹应删掉");
+        Eq("old exe", Read(app, "BetterUnzip.exe" + Updater.OldSuffix), "旧文件改名保留到下次启动");
+
+        Eq(3, Updater.CleanupOld(app), "下次启动删掉三个旧文件");
+        Eq(0, Directory.GetFiles(app, "*" + Updater.OldSuffix, SearchOption.AllDirectories).Length);
+        Eq("my settings", Read(app, "data/settings.json"));
+
+        // 连续更新两次：上次的旧文件还在时也能换
+        Updater.Apply(MakePackage("new2", new() { ["BetterUnzip.exe"] = "v2" }), app);
+        Updater.Apply(MakePackage("new3", new() { ["BetterUnzip.exe"] = "v3" }), app);
+        Eq("v3", Read(app, "BetterUnzip.exe"));
+    }
+
+    public void T_Update_NestedFolderPackage()
+    {
+        var app = MakeInstalledApp();
+        Updater.Apply(MakePackage("nested", new() { ["BetterUnzip/BetterUnzip.exe"] = "new exe" }), app);
+        Eq("new exe", Read(app, "BetterUnzip.exe"));
+        True(!File.Exists(Path.Combine(app, "BetterUnzip", "BetterUnzip.exe")), "多套的一层文件夹不应带进来");
+    }
+
+    public void T_Update_BadPackageChangesNothing()
+    {
+        var app = MakeInstalledApp();
+        var threw = false;
+        try { Updater.Apply(MakePackage("bad", new() { ["readme.txt"] = "x" }), app); }
+        catch (InvalidDataException) { threw = true; }
+        True(threw, "不是发布包应报错");
+        Eq("old exe", Read(app, "BetterUnzip.exe"));
+        Eq(0, Directory.GetFiles(app, "*" + Updater.OldSuffix, SearchOption.AllDirectories).Length);
+        True(!Directory.Exists(Path.Combine(app, ".update")), "临时文件夹应删掉");
+    }
+
+    public void T_Update_FailureRollsBack()
+    {
+        var app = MakeInstalledApp();
+        // 新版里的 b.dll 在旧版里是个文件夹，放不进去，模拟换到一半失败
+        Directory.CreateDirectory(Path.Combine(app, "b.dll"));
+        var zip = MakePackage("half", new()
+        {
+            ["BetterUnzip.exe"] = "new exe",
+            ["a.dll"] = "new a",
+            ["b.dll"] = "new b",
+            ["c.dll"] = "new c",
+            ["7-Zip/7z.dll"] = "new 7z",
+        });
+        var threw = false;
+        try { Updater.Apply(zip, app); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { threw = true; }
+        True(threw, "放不进去应报错");
+        Eq("old exe", Read(app, "BetterUnzip.exe"));
+        Eq("old a", Read(app, "a.dll"));
+        Eq("old 7z", Read(app, "7-Zip/7z.dll"));
+        True(!File.Exists(Path.Combine(app, "c.dll")), "新增的文件应撤掉");
+        Eq(0, Directory.GetFiles(app, "*" + Updater.OldSuffix, SearchOption.AllDirectories).Length, "不留改名文件");
+    }
+
+    /// <summary>真实情况：程序正在运行，exe 和已加载的 7z.dll 都被占用。</summary>
+    public void T_Update_ReplacesFilesInUse()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var app = MakeInstalledApp();
+        var exe = Path.Combine(app, "BetterUnzip.exe");
+        File.Copy(_sevenZip, exe, true); // 用 7z.exe 冒充正在运行的程序：从标准输入读数据，输入不结束就一直运行
+        var dll = Path.Combine(app, "7-Zip", "7z.dll");
+        File.Copy(Path.Combine(Path.GetDirectoryName(_sevenZip)!, "7z.dll"), dll, true);
+        var lib = System.Runtime.InteropServices.NativeLibrary.Load(dll);
+        using var running = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe)
+        {
+            ArgumentList = { "a", "-si", "--", Path.Combine(_work, "stdin.7z") },
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true,
+        })!;
+        Thread.Sleep(300);
+        try
+        {
+            var deleteBlocked = false;
+            try { File.Delete(exe); }
+            catch (UnauthorizedAccessException) { deleteBlocked = true; }
+            catch (IOException) { deleteBlocked = true; }
+            True(deleteBlocked, "前提：运行中的 exe 不能直接删除");
+
+            Updater.Apply(MakePackage("inuse", new() { ["BetterUnzip.exe"] = "new exe", ["7-Zip/7z.dll"] = "new 7z" }), app);
+            Eq("new exe", Read(app, "BetterUnzip.exe"));
+            Eq("new 7z", Read(app, "7-Zip/7z.dll"));
+            True(!running.HasExited, "旧程序应继续运行");
+            Updater.CleanupOld(app); // 仍在使用的旧文件删不掉，不应报错
+            True(File.Exists(exe + Updater.OldSuffix), "占用中的旧 exe 留到下次删");
+        }
+        finally
+        {
+            running.Kill();
+            running.WaitForExit();
+            System.Runtime.InteropServices.NativeLibrary.Free(lib);
+        }
+        Thread.Sleep(200);
+        Updater.CleanupOld(app);
+        Eq(0, Directory.GetFiles(app, "*" + Updater.OldSuffix, SearchOption.AllDirectories).Length, "程序退出后旧文件都删掉");
+    }
 }

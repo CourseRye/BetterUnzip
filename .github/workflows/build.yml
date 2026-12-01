@@ -117,6 +117,87 @@ jobs:
           if (-not ($lines -match 'b.zip')) { throw "第二个实例转交的 b.zip 没有被处理" }
           Remove-Item -Recurse -Force "$app/data"
 
+      # 一键更新：本地起一个假的发布源，点“更新并重启”，检查文件被替换、程序重启、设置保留、旧文件清理
+      - name: 一键更新端到端测试
+        shell: pwsh
+        run: |
+          $src = Resolve-Path "artifacts/BetterUnzip"
+          $root = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/upd"
+          $old = "$root/app"
+          Copy-Item -Recurse $src $old
+          New-Item -ItemType Directory -Force -Path "$old/data" | Out-Null
+          '{"TopMost":true}' | Set-Content -Encoding utf8 "$old/data/settings.json"
+          '[{"Password":"keep-me","UseCount":3}]' | Set-Content -Encoding utf8 "$old/data/passwords.json"
+
+          # 新版本 = 同一份程序 + 一个标记文件
+          Copy-Item -Recurse $src "$root/pkg"
+          "updated" | Set-Content "$root/pkg/update-marker.txt"
+          Compress-Archive -Path "$root/pkg/*" -DestinationPath "$root/pkg.zip"
+          $size = (Get-Item "$root/pkg.zip").Length
+          $sha = (Get-FileHash "$root/pkg.zip" -Algorithm SHA256).Hash.ToLower()
+          $port = 18765
+          $json = '{"tag_name":"v99.0.0","prerelease":false,"html_url":"http://localhost:' + $port + '/","assets":[{"name":"BetterUnzip-win-x64.zip","browser_download_url":"http://localhost:' + $port + '/pkg.zip","size":' + $size + ',"digest":"sha256:' + $sha + '"}]}'
+          $json | Set-Content -Encoding utf8 "$root/latest.json"
+
+          $server = Start-Job -ArgumentList $root, $port -ScriptBlock {
+            param($root, $port)
+            $l = [Net.HttpListener]::new(); $l.Prefixes.Add("http://localhost:$port/"); $l.Start()
+            while ($true) {
+              $c = $l.GetContext()
+              $file = if ($c.Request.Url.AbsolutePath -eq "/pkg.zip") { "$root/pkg.zip" } else { "$root/latest.json" }
+              $bytes = [IO.File]::ReadAllBytes($file)
+              $c.Response.ContentLength64 = $bytes.Length
+              $c.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+              $c.Response.Close()
+            }
+          }
+          Start-Sleep -Seconds 2
+
+          $env:BETTERUNZIP_UPDATE_FEED = "http://localhost:$port/latest.json"
+          $p = Start-Process -FilePath "$old/BetterUnzip.exe" -PassThru
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          while ($sw.ElapsedMilliseconds -lt 30000) { $p.Refresh(); if ($p.MainWindowHandle -ne 0 -or $p.HasExited) { break }; Start-Sleep -Milliseconds 100 }
+          if ($p.HasExited) { throw "程序启动后立即退出" }
+
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          $win = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+          $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, "更新并重启")
+          $button = $null
+          $sw.Restart()
+          while ($null -eq $button -and $sw.ElapsedMilliseconds -lt 30000) {
+            $button = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+            Start-Sleep -Milliseconds 300
+          }
+          if ($null -eq $button) { Receive-Job $server; throw "没有出现“更新并重启”按钮" }
+          "看到更新提示，用时 $($sw.ElapsedMilliseconds) ms"
+          $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+
+          if (-not $p.WaitForExit(60000)) { throw "旧进程没有退出" }
+          "旧进程已退出"
+          $sw.Restart()
+          $new = $null
+          while ($null -eq $new -and $sw.ElapsedMilliseconds -lt 30000) {
+            $new = Get-Process BetterUnzip -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$old*" } | Select-Object -First 1
+            Start-Sleep -Milliseconds 200
+          }
+          if ($null -eq $new) { throw "更新后没有重新启动" }
+          "新进程已启动：$($new.Id)"
+          Start-Sleep -Seconds 6
+          $new.Refresh()
+          if ($new.HasExited) { throw "新进程启动后退出了" }
+
+          if (-not (Test-Path "$old/update-marker.txt")) { throw "新文件没有放进去" }
+          $leftover = Get-ChildItem -Recurse "$old" -Filter "*.old-update"
+          if ($leftover) { $leftover.FullName; throw "重启后旧文件应已清理" }
+          if (Test-Path "$old/.update") { throw "临时文件夹应已删除" }
+          if (-not ((Get-Content "$old/data/passwords.json" -Raw) -match "keep-me")) { throw "密码本丢了" }
+          if (-not ((Get-Content "$old/data/settings.json" -Raw) -match '"TopMost":\s*true')) { Get-Content "$old/data/settings.json"; throw "设置丢了" }
+
+          Stop-Process -Id $new.Id -Force
+          Stop-Job $server; Remove-Job $server -Force
+          if (Test-Path "$old/data/error.log") { Get-Content "$old/data/error.log"; throw "更新过程中记录了错误" }
+          "一键更新端到端测试通过"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -157,5 +238,6 @@ jobs:
             下载 BetterUnzip-win-x64.zip，解压后直接运行 BetterUnzip.exe，不需要安装，已自带 7-Zip 和运行库。
 
             1. 程序数据保存在程序目录的 data 文件夹中。
-            2. 旧版的密码本（password.pkl）可以在密码页点“导入”。
-            3. 功能说明见仓库首页的 README。
+            2. 0.5.0 起有新版本时窗口顶部会提示，点“更新并重启”即可，设置和密码本都会保留。更早的版本请关掉程序，把新版解压到原来的文件夹并覆盖。
+            3. 旧版的密码本（password.pkl）可以在密码页点“导入”。
+            4. 功能说明见仓库首页的 README。
