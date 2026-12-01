@@ -117,7 +117,7 @@ jobs:
           if (-not ($lines -match 'b.zip')) { throw "第二个实例转交的 b.zip 没有被处理" }
           Remove-Item -Recurse -Force "$app/data"
 
-      # 一键更新：本地起一个假的发布源，点“更新并重启”，检查文件被替换、程序重启、设置保留、旧文件清理
+      # 一键更新：本地起一个假的发布源，点「更新并重启」，检查文件被替换、程序重启、设置保留、旧文件清理
       - name: 一键更新端到端测试
         shell: pwsh
         run: |
@@ -168,7 +168,7 @@ jobs:
             $button = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
             Start-Sleep -Milliseconds 300
           }
-          if ($null -eq $button) { Receive-Job $server; throw "没有出现“更新并重启”按钮" }
+          if ($null -eq $button) { Receive-Job $server; throw "没有出现「更新并重启」按钮" }
           "看到更新提示，用时 $($sw.ElapsedMilliseconds) ms"
           $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 
