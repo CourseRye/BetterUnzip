@@ -1,12 +1,12 @@
-# OnlyUnzip
+# BetterUnzip
 
-存储密码、自动测试密码并解压的小工具，通过调用 7-Zip 实现。本仓库是 [PPJUST/OnlyUnzip](https://github.com/PPJUST/OnlyUnzip) 的 C# 重写版，界面使用 WinUI 3。
+存储密码、自动测试密码并解压的小工具，通过调用 7-Zip 实现。前身是 OnlyUnzip，本仓库是 [PPJUST/OnlyUnzip](https://github.com/PPJUST/OnlyUnzip) 的 C# 重写版，界面使用 WinUI 3。
 
 ## 1.0 下载与运行
 
-1. 在仓库的 Releases 页面下载最新版本的 `OnlyUnzip-win-x64.zip`。代码合并到 main 后会自动编译并发布，版本号取自界面项目的 Version。
-2. 解压后直接运行 `OnlyUnzip.exe`，不需要安装，自带 7-Zip 和运行库。
-3. 程序数据保存在程序目录的 `data` 文件夹；程序目录不可写时，改存到 `%LOCALAPPDATA%\OnlyUnzip`。
+1. 在仓库的 Releases 页面下载最新版本的 `BetterUnzip-win-x64.zip`。代码合并到 main 后会自动编译并发布，版本号取自界面项目的 Version。
+2. 解压后直接运行 `BetterUnzip.exe`，不需要安装，自带 7-Zip 和运行库。
+3. 程序数据保存在程序目录的 `data` 文件夹；程序目录不可写时，改存到 `%LOCALAPPDATA%\BetterUnzip`。
 
 ## 2.0 从旧版迁移
 
@@ -17,7 +17,7 @@
 ## 3.0 使用方法
 
 1. 把文件或文件夹拖到窗口任意位置；处理中可以继续拖入，新文件排队处理。
-2. 把文件拖到 `OnlyUnzip.exe` 上：程序已在运行时，文件会交给已打开的窗口。
+2. 把文件拖到 `BetterUnzip.exe` 上：程序已在运行时，文件会交给已打开的窗口。
 3. 密码优先级：本次运行中成功过的密码，其次是临时密码，再次是文件名中的密码，最后是密码本中使用次数多的密码。
 
 ## 4.0 功能

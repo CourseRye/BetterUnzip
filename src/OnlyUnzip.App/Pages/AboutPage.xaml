@@ -5,7 +5,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <ScrollViewer>
         <StackPanel Padding="24,8,24,24" Spacing="12" MaxWidth="640" HorizontalAlignment="Left">
-            <TextBlock Text="OnlyUnzip" Style="{StaticResource TitleTextBlockStyle}" />
+            <TextBlock Text="BetterUnzip" Style="{StaticResource TitleTextBlockStyle}" />
             <TextBlock x:Name="VersionText" Style="{StaticResource HintText}" />
             <TextBlock TextWrapping="Wrap"
                        Text="存储密码、自动测试密码并解压的小工具。通过调用 7-Zip 实现，本质上是一个省去输入 7-Zip 命令行的调用器。" />
@@ -13,7 +13,7 @@
                 <StackPanel Spacing="6">
                     <TextBlock Text="使用方法" Style="{StaticResource BodyStrongTextBlockStyle}" />
                     <TextBlock TextWrapping="Wrap" Text="1. 把文件或文件夹拖到窗口任意位置；处理中可以继续拖入，会排队处理。" />
-                    <TextBlock TextWrapping="Wrap" Text="2. 把文件拖到 OnlyUnzip.exe 上，或在程序运行时再次这样操作，文件都会交给已打开的窗口。" />
+                    <TextBlock TextWrapping="Wrap" Text="2. 把文件拖到 BetterUnzip.exe 上，或在程序运行时再次这样操作，文件都会交给已打开的窗口。" />
                     <TextBlock TextWrapping="Wrap" Text="3. 密码优先级：本次运行中成功过的密码 > 临时密码 > 文件名中的密码 > 密码本中使用次数多的密码。" />
                 </StackPanel>
             </Border>
