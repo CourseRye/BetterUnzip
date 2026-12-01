@@ -16,9 +16,8 @@ public partial class App : Application
         InitializeComponent();
         UnhandledException += (_, e) =>
         {
-            Services.Log(e.Exception);
             e.Handled = true;
-            _window?.ShowError("程序出现错误：" + e.Exception.Message);
+            Services.Report(e.Exception, "出了点问题，已记录到日志");
         };
     }
 

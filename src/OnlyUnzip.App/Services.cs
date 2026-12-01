@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using OnlyUnzip.Core;
 
 namespace OnlyUnzip.App;
@@ -13,8 +14,8 @@ public static class Services
     public static FolderWatcher Watcher { get; private set; } = null!;
     public static MainWindow? MainWindow { get; set; }
 
-    /// <summary>首次启动时自动迁移的结果，界面上提示一次。</summary>
-    public static string? MigrationMessage { get; private set; }
+    /// <summary>实际使用的 7-Zip：自带的和系统里安装的，取版本较新的那个。</summary>
+    public static string SevenZip { get; private set; } = string.Empty;
 
     public static void Initialize()
     {
@@ -22,32 +23,50 @@ public static class Services
         Settings = new SettingsStore(Paths.SettingsFile);
         Passwords = new PasswordStore(Paths.PasswordFile, Paths.BackupDir);
         History = new HistoryStore(Paths.HistoryDir);
-        Engine = new TaskEngine(Settings, Passwords, History, SevenZipPath);
-        Engine.Error += Log;
+        SevenZip = PickNewestSevenZip();
+        Engine = new TaskEngine(Settings, Passwords, History, _ => SevenZip);
+        // 处理中的意外错误：记日志，并在界面上简短提示一次
+        Engine.Error += e => Report(e, "处理时出了点问题，已记录到日志");
         Watcher = new FolderWatcher(Engine);
         Watcher.Error += msg => Log(new Exception(msg));
-
-        // 首次启动：程序目录里有旧版数据就自动导入一次
-        var s = Settings.Snapshot();
-        if (!s.LegacyMigrated && LegacyMigrator.HasLegacyData(Paths.AppDir))
-        {
-            try
-            {
-                MigrationMessage = "已自动导入旧版数据。" +
-                                   LegacyMigrator.Migrate(Paths.AppDir, Settings, Passwords, History);
-            }
-            catch (Exception e)
-            {
-                Log(e);
-                MigrationMessage = "旧版数据导入失败：" + e.Message;
-            }
-        }
         Watcher.Apply(Settings.Snapshot());
     }
 
-    public static string SevenZipPath(AppSettings s) =>
-        !string.IsNullOrWhiteSpace(s.SevenZipPath) && File.Exists(s.SevenZipPath) ? s.SevenZipPath : Paths.DefaultSevenZip;
+    /// <summary>
+    /// 自带的 7-Zip 随程序更新；用户自己装了更新的 7-Zip 时直接用装的那个，不需要任何设置。
+    /// </summary>
+    private static string PickNewestSevenZip()
+    {
+        var candidates = new List<string> { Paths.DefaultSevenZip };
+        foreach (var root in new[]
+                 {
+                     Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                     Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                 })
+        {
+            if (!string.IsNullOrEmpty(root)) candidates.Add(Path.Combine(root, "7-Zip", "7z.exe"));
+        }
+        string best = Paths.DefaultSevenZip;
+        var bestVersion = new Version(0, 0);
+        foreach (var path in candidates.Where(File.Exists))
+        {
+            Version version;
+            try
+            {
+                var info = FileVersionInfo.GetVersionInfo(path);
+                version = new Version(info.FileMajorPart, info.FileMinorPart);
+            }
+            catch (Exception) { continue; }
+            if (version > bestVersion)
+            {
+                best = path;
+                bestVersion = version;
+            }
+        }
+        return best;
+    }
 
+    /// <summary>只写日志，不打扰用户。用于用户无能为力的内部问题。</summary>
     public static void Log(Exception e)
     {
         try
@@ -55,7 +74,13 @@ public static class Services
             File.AppendAllText(Paths.LogFile, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {e}\n\n");
         }
         catch (IOException) { }
-        MainWindow?.DispatcherQueue.TryEnqueue(() => MainWindow.ShowError(e.Message));
+    }
+
+    /// <summary>写日志，并在窗口顶部用一句话告诉用户。</summary>
+    public static void Report(Exception e, string message)
+    {
+        Log(e);
+        MainWindow?.DispatcherQueue.TryEnqueue(() => MainWindow.ShowError(message));
     }
 
     public static void OpenInExplorer(string? path)
@@ -64,9 +89,21 @@ public static class Services
         try
         {
             if (File.Exists(path) || Directory.Exists(path))
-                System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{path}\"");
+                Process.Start("explorer.exe", $"/select,\"{path}\"");
             else if (Path.GetDirectoryName(path) is { } dir && Directory.Exists(dir))
-                System.Diagnostics.Process.Start("explorer.exe", $"\"{dir}\"");
+                Process.Start("explorer.exe", $"\"{dir}\"");
+        }
+        catch (System.ComponentModel.Win32Exception) { }
+    }
+
+    /// <summary>打开解压出的文件夹本身（而不是在上一级里选中它）。</summary>
+    public static void OpenFolder(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        try
+        {
+            if (Directory.Exists(path)) Process.Start("explorer.exe", $"\"{path}\"");
+            else OpenInExplorer(path);
         }
         catch (System.ComponentModel.Win32Exception) { }
     }

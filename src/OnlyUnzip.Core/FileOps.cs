@@ -162,6 +162,26 @@ public static class FileOps
     }
 
     /// <summary>删除到回收站；非 Windows 平台直接删除。</summary>
+    /// <summary>
+    /// 这个位置能否移到回收站。网络位置和 U 盘这类可移动磁盘没有回收站，
+    /// 系统会直接永久删除，所以调用方应保留文件。
+    /// </summary>
+    public static bool HasRecycleBin(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return true;
+        var full = Path.GetFullPath(path);
+        if (full.StartsWith(@"\\", StringComparison.Ordinal)) return false;
+        try
+        {
+            var root = Path.GetPathRoot(full);
+            return !string.IsNullOrEmpty(root) && new DriveInfo(root).DriveType == DriveType.Fixed;
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     public static void DeleteToRecycleBin(string path)
     {
         if (!Exists(path)) return;

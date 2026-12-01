@@ -57,30 +57,18 @@
             <Frame x:Name="ContentFrame" />
         </NavigationView>
 
-        <!-- 拖入时出现：大落点解压，小落点只找密码。任何页面都一样 -->
+        <!-- 拖入时出现，任何页面都一样 -->
         <Grid x:Name="DropOverlay" Grid.Row="1" Grid.RowSpan="2" Visibility="Collapsed" Padding="16"
-              Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}" RowSpacing="12">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="3*" />
-                <RowDefinition Height="*" />
-            </Grid.RowDefinitions>
-            <Border x:Name="ExtractTarget" CornerRadius="12" BorderThickness="2"
+              Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}">
+            <Border CornerRadius="12" BorderThickness="2"
                     BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
                     Background="{ThemeResource AccentFillColorTertiaryBrush}">
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
                     <FontIcon Glyph="&#xE896;" FontSize="36" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
                     <TextBlock Text="松开即解压" HorizontalAlignment="Center" Style="{StaticResource SubtitleTextBlockStyle}"
                                Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
-                    <TextBlock x:Name="ExtractTargetHint" HorizontalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}"
+                    <TextBlock x:Name="DropOverlayHint" HorizontalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}"
                                Foreground="{ThemeResource TextOnAccentFillColorSecondaryBrush}" />
-                </StackPanel>
-            </Border>
-            <Border x:Name="FindTarget" Grid.Row="1" CornerRadius="12" BorderThickness="2"
-                    BorderBrush="{ThemeResource ControlStrongStrokeColorDefaultBrush}"
-                    Background="{ThemeResource LayerFillColorDefaultBrush}">
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
-                    <FontIcon Glyph="&#xE721;" FontSize="18" />
-                    <TextBlock Text="拖到这里：只找密码，不解压" VerticalAlignment="Center" />
                 </StackPanel>
             </Border>
         </Grid>

@@ -176,46 +176,6 @@ public sealed class PasswordStore
     };
 }
 
-/// <summary>从文件名中提取可能的密码。</summary>
-public static class FilenamePasswords
-{
-    // 与旧版规则一致，修正了“规则要求后面必须有空格，导致位于文件名末尾时提取不到”的问题
-    private static readonly Regex[] Patterns =
-    {
-        new(@"#(.+?)(?=\s|$)"),
-        new(@"@(.+?)(?=\s|$)"),
-        new(@"【(.*?)】"),
-        new(@"\[(.*?)\]"),
-        new(@"\((.*?)\)"),
-        new(@"（(.*?)）"),
-        new(@"解压密码[:：]?\s*(\S+?)(?=\s|$)"),
-        new(@"解压码[:：]?\s*(\S+?)(?=\s|$)"),
-        new(@"密码[:：]?\s*(\S+?)(?=\s|$)"),
-        new(@"pw[:：]?\s*(\S+?)(?=\s|$)", RegexOptions.IgnoreCase),
-    };
-
-    /// <param name="title">去掉扩展名的文件名</param>
-    public static List<string> Extract(string title)
-    {
-        var result = new List<string>();
-        void Add(string s)
-        {
-            s = s.Trim();
-            if (s.Length > 0 && !result.Contains(s)) result.Add(s);
-        }
-        foreach (var p in Patterns)
-            foreach (Match m in p.Matches(title))
-                Add(m.Groups[1].Value);
-        var parts = title.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length > 0)
-        {
-            Add(parts[0]);
-            Add(parts[^1]);
-        }
-        return result;
-    }
-}
-
 /// <summary>从用户拖入的文件中读取密码：旧版密码本、ini、txt。</summary>
 public static class PasswordImport
 {

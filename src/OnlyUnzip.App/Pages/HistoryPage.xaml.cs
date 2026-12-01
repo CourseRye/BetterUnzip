@@ -1,7 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Navigation;
 using OnlyUnzip.Core;
 using Windows.ApplicationModel.DataTransfer;
 
@@ -9,22 +8,28 @@ namespace OnlyUnzip.App.Pages;
 
 public sealed partial class HistoryPage : Page
 {
-    private ResultRow? _contextRow;
-    private CancellationTokenSource? _searchDelay;
+    private CancellationTokenSource? _reloadDelay;
+    private bool _dirty = true;
 
     public HistoryPage()
     {
         InitializeComponent();
+        // 有新记录时自动刷新；页面不可见时只做标记，回到页面再刷新
+        Services.History.Added += _ => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (IsLoaded) ReloadSoon();
+            else _dirty = true;
+        });
     }
 
-    protected override void OnNavigatedTo(NavigationEventArgs e)
+    private void Page_Loaded(object sender, RoutedEventArgs e)
     {
-        base.OnNavigatedTo(e);
-        Reload();
+        if (_dirty) Reload();
     }
 
     private async void Reload()
     {
+        _dirty = false;
         var keyword = SearchBox.Text?.Trim();
         ResultState? state = StateBox.SelectedIndex switch
         {
@@ -38,17 +43,22 @@ public sealed partial class HistoryPage : Page
         CountText.Text = records.Count >= 3000 ? "显示最近 3000 条" : $"共 {records.Count} 条";
     }
 
-    private async void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    /// <summary>连续输入或连续完成多个文件时合并成一次刷新。</summary>
+    private async void ReloadSoon()
     {
-        if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput) return;
-        _searchDelay?.Cancel();
-        _searchDelay = new CancellationTokenSource();
+        _reloadDelay?.Cancel();
+        _reloadDelay = new CancellationTokenSource();
         try
         {
-            await Task.Delay(300, _searchDelay.Token);
+            await Task.Delay(300, _reloadDelay.Token);
             Reload();
         }
         catch (TaskCanceledException) { }
+    }
+
+    private void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput) ReloadSoon();
     }
 
     private void SearchBox_QuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args) => Reload();
@@ -58,41 +68,39 @@ public sealed partial class HistoryPage : Page
         if (IsLoaded) Reload();
     }
 
-    private void Refresh_Click(object sender, RoutedEventArgs e) => Reload();
-
-    private void HistoryList_RightTapped(object sender, RightTappedRoutedEventArgs e) =>
-        _contextRow = (e.OriginalSource as FrameworkElement)?.DataContext as ResultRow;
-
     private void HistoryList_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
-        if ((e.OriginalSource as FrameworkElement)?.DataContext is ResultRow row)
-            Services.OpenInExplorer(row.ExtractPath ?? row.FilePath);
-    }
-
-    private void Reprocess_Click(object sender, RoutedEventArgs e)
-    {
-        if (_contextRow is null) return;
-        if (!File.Exists(_contextRow.FilePath))
-        {
-            Services.MainWindow?.ShowError("源文件已不存在：" + _contextRow.FilePath);
-            return;
-        }
-        Services.Engine.Enqueue(new[] { _contextRow.FilePath });
-        Services.MainWindow?.NavigateHome();
+        if ((e.OriginalSource as FrameworkElement)?.DataContext is not ResultRow row) return;
+        if (row.HasExtractPath) Services.OpenFolder(row.ExtractPath);
+        else Services.OpenInExplorer(row.FilePath);
     }
 
     private void OpenRow_Click(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is ResultRow row) Services.OpenInExplorer(row.ExtractPath);
+        if ((sender as FrameworkElement)?.DataContext is ResultRow row) Services.OpenFolder(row.ExtractPath);
     }
 
-    private void OpenSource_Click(object sender, RoutedEventArgs e) => Services.OpenInExplorer(_contextRow?.FilePath);
-
-    private void OpenExtract_Click(object sender, RoutedEventArgs e) => Services.OpenInExplorer(_contextRow?.ExtractPath);
-
-    private void CopyPassword_Click(object sender, RoutedEventArgs e) => Copy(_contextRow?.Password);
-
-    private void CopyPath_Click(object sender, RoutedEventArgs e) => Copy(_contextRow?.FilePath);
+    /// <summary>右键菜单只列出对这一行有用的操作。</summary>
+    private void HistoryList_RightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        if ((e.OriginalSource as FrameworkElement)?.DataContext is not ResultRow row) return;
+        var menu = new MenuFlyout();
+        void Add(string text, Action action)
+        {
+            var item = new MenuFlyoutItem { Text = text };
+            item.Click += (_, _) => action();
+            menu.Items.Add(item);
+        }
+        var sourceExists = File.Exists(row.FilePath);
+        // 不跳转页面，进度显示在顶部
+        if (sourceExists) Add("重新解压", () => Services.Engine.Enqueue(new[] { row.FilePath }, TaskSource.User, ArchiveMode.Extract));
+        if (row.HasExtractPath && Directory.Exists(row.ExtractPath)) Add("打开解压位置", () => Services.OpenFolder(row.ExtractPath));
+        if (sourceExists) Add("打开压缩包位置", () => Services.OpenInExplorer(row.FilePath));
+        if (row.HasPassword) Add("复制密码", () => Copy(row.Password));
+        Add("复制文件路径", () => Copy(row.FilePath));
+        menu.ShowAt(e.OriginalSource as FrameworkElement, e.GetPosition(e.OriginalSource as UIElement));
+        e.Handled = true;
+    }
 
     private static void Copy(string? text)
     {

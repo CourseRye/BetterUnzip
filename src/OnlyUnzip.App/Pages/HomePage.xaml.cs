@@ -3,7 +3,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using OnlyUnzip.Core;
-using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
 
 namespace OnlyUnzip.App.Pages;
@@ -12,10 +11,8 @@ public sealed partial class HomePage : Page
 {
     private readonly ObservableCollection<ResultRow> _results = new();
     private readonly ObservableCollection<string> _passwords = new();
-    private readonly List<string> _failed = new();
     private int _total;
     private int _index;
-    private ArchiveMode _currentMode = ArchiveMode.Extract;
 
     public HomePage()
     {
@@ -27,35 +24,23 @@ public sealed partial class HomePage : Page
         engine.RunStarted += () => Ui(OnRunStarted);
         engine.ItemStarted += (i, n, f) => Ui(() => OnItemStarted(i, n, f));
         engine.StepChanged += s => Ui(() => StageText.Text = s);
-        engine.PasswordProgressChanged += (i, n, pw) => Ui(() =>
+        engine.PasswordProgressChanged += (i, n, _) => Ui(() =>
         {
-            StageText.Text = $"正在试密码 {i} / {n}";
+            StageText.Text = $"找密码 {i} / {n}";
             StageBar.Value = n == 0 ? 0 : 100.0 * i / n;
         });
         engine.ExtractProgressChanged += p => Ui(() =>
         {
-            StageText.Text = $"正在解压 {p}%";
+            StageText.Text = $"解压 {p}%";
             StageBar.Value = p;
         });
-        engine.ItemFinished += (item, mode) => Ui(() => OnItemFinished(item, mode));
+        engine.ItemFinished += (item, _) => Ui(() => _results.Insert(0, ResultRow.From(item)));
         engine.RunFinished += s => Ui(() => OnRunFinished(s));
-        engine.Notice += msg => Ui(() => ShowSummary(msg, InfoBarSeverity.Warning));
+        engine.Notice += msg => Ui(() => ShowSummary(msg, InfoBarSeverity.Informational));
         engine.QueueChanged += _ => Ui(UpdateOverall);
-
-        Services.Settings.Changed += () => Ui(UpdateDropHint);
-        UpdateDropHint();
     }
 
     private void Ui(Action action) => DispatcherQueue.TryEnqueue(() => action());
-
-    /// <summary>拖放区说明结果会放在哪里。</summary>
-    private void UpdateDropHint()
-    {
-        var s = Services.Settings.Snapshot();
-        DropHint.Text = s.OutputFolderEnabled && !string.IsNullOrWhiteSpace(s.OutputFolder)
-            ? $"自动找密码并解压到 {s.OutputFolder}\n拖到下方小区域则只找密码"
-            : "自动找密码并解压到压缩包旁边\n拖动时放到下方小区域则只找密码";
-    }
 
     // ---------- 本次先试的密码 ----------
 
@@ -63,9 +48,14 @@ public sealed partial class HomePage : Page
     {
         if (e.Key != VirtualKey.Enter) return;
         e.Handled = true;
-        foreach (var pw in PasswordImport.ParseText(PasswordInput.Text).Select(p => p.Trim()).Where(p => p.Length > 0))
-            if (!_passwords.Contains(pw)) _passwords.Insert(0, pw);
+        AddTempPasswords(PasswordInput.Text);
         PasswordInput.Text = string.Empty;
+    }
+
+    private void AddTempPasswords(string text)
+    {
+        foreach (var pw in PasswordImport.ParseText(text).Select(p => p.Trim()).Where(p => p.Length > 0))
+            if (!_passwords.Contains(pw)) _passwords.Insert(0, pw);
         SyncPasswords();
     }
 
@@ -95,13 +85,14 @@ public sealed partial class HomePage : Page
 
     private void OnRunStarted()
     {
-        _failed.Clear();
         _total = _index = 0;
         SummaryBar.IsOpen = false;
         SummaryBar.ActionButton = null;
         DropZone.Visibility = Visibility.Collapsed;
         ProgressPanel.Visibility = Visibility.Visible;
-        CurrentFileText.Text = "正在查找压缩包…";
+        StopButton.IsEnabled = true;
+        StopButton.Content = "停止";
+        CurrentFileText.Text = "准备中…";
         StageText.Text = string.Empty;
         StageBar.Value = 0;
         OverallText.Text = string.Empty;
@@ -113,7 +104,7 @@ public sealed partial class HomePage : Page
         _total = total;
         CurrentFileText.Text = Path.GetFileName(file);
         ToolTipService.SetToolTip(CurrentFileText, file);
-        StageText.Text = "正在检查…";
+        StageText.Text = "检查压缩包";
         StageBar.Value = 0;
         UpdateOverall();
     }
@@ -125,33 +116,32 @@ public sealed partial class HomePage : Page
         OverallText.Text = $"第 {_index} 个，共 {_total} 个" + (queued > 0 ? $"，之后还有 {queued} 批" : string.Empty);
     }
 
-    private void OnItemFinished(ArchiveItem item, ArchiveMode mode)
-    {
-        _currentMode = mode;
-        _results.Insert(0, ResultRow.From(item, mode));
-        if (item.Result.State == ResultState.Fail && item.Result.Kind != ResultKind.UserStopped &&
-            item.Members.FirstOrDefault(File.Exists) is { } path)
-            _failed.Add(path);
-    }
-
     private void OnRunFinished(RunSummary summary)
     {
         ProgressPanel.Visibility = Visibility.Collapsed;
         DropZone.Visibility = Visibility.Visible;
-        if (summary.Total == 0) return;
-        var head = summary.Stopped ? "已停止" : "处理完成";
-        var parts = new List<string> { $"成功 {summary.Success} 个" };
-        if (summary.Fail > 0) parts.Add($"失败 {summary.Fail} 个");
-        if (summary.Skip > 0) parts.Add($"跳过 {summary.Skip} 个");
-        ShowSummary($"{head}：{string.Join("，", parts)}", summary.Fail > 0 ? InfoBarSeverity.Warning : InfoBarSeverity.Success);
-        if (_failed.Count > 0)
+        if (summary.Total == 0 && summary.Remaining.Count == 0) return;
+
+        var head = summary.Stopped ? "已停止" : "完成";
+        var message = $"{head}：{Summary.Text(summary)}";
+        var needPassword = _results.Count(r => r.NeedsPassword);
+        if (needPassword > 0) message += $"。{needPassword} 个需要密码，在下方输入后会自动重试";
+        ShowSummary(message, summary.Fail > 0 ? InfoBarSeverity.Warning : InfoBarSeverity.Success);
+
+        // 停下来的可以接着做
+        if (summary.Remaining.Count > 0)
         {
-            var files = _failed.ToList();
-            var mode = _currentMode;
-            var retry = new Button { Content = $"重试失败的 {files.Count} 个" };
-            ToolTipService.SetToolTip(retry, "可以先在上方输入密码再重试");
-            retry.Click += (_, _) => Services.Engine.Enqueue(files, TaskSource.User, mode);
-            SummaryBar.ActionButton = retry;
+            var remaining = summary.Remaining.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var resume = new Button
+            {
+                Content = remaining.Any(Directory.Exists) ? "继续处理剩下的" : $"继续剩下的 {remaining.Count} 个",
+            };
+            resume.Click += (_, _) =>
+            {
+                SummaryBar.IsOpen = false;
+                Services.Engine.Enqueue(remaining, TaskSource.User, ArchiveMode.Extract);
+            };
+            SummaryBar.ActionButton = resume;
         }
     }
 
@@ -162,27 +152,35 @@ public sealed partial class HomePage : Page
         SummaryBar.IsOpen = true;
     }
 
-    private void StopNow_Click(object sender, RoutedEventArgs e) => Services.Engine.StopNow();
-
-    private void StopAfter_Click(object sender, RoutedEventArgs e)
+    private void Stop_Click(object sender, RoutedEventArgs e)
     {
-        Services.Engine.StopAfterCurrent();
-        OverallText.Text = "处理完当前文件后停止";
+        Services.Engine.StopNow();
+        StopButton.IsEnabled = false;
+        StopButton.Content = "正在停止…";
     }
 
-    // ---------- 结果行按钮 ----------
+    // ---------- 结果行 ----------
 
     private void Open_Click(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is ResultRow row) Services.OpenInExplorer(row.ExtractPath);
+        if ((sender as FrameworkElement)?.DataContext is ResultRow row) Services.OpenFolder(row.ExtractPath);
     }
 
-    private void CopyPassword_Click(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// 在没找到密码的那一行输入密码：这个密码加入“先试的密码”，
+    /// 本轮所有需要密码的文件一起重试（同一来源的压缩包往往是同一个密码），这一行先试。
+    /// </summary>
+    private void RowPassword_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is not ResultRow row || string.IsNullOrEmpty(row.Password)) return;
-        var package = new DataPackage();
-        package.SetText(row.Password);
-        Clipboard.SetContent(package);
-        if (sender is Button b) b.Content = "已复制";
+        if (e.Key != VirtualKey.Enter || sender is not TextBox box || box.DataContext is not ResultRow row) return;
+        e.Handled = true;
+        if (string.IsNullOrWhiteSpace(box.Text)) return;
+        AddTempPasswords(box.Text);
+        var retry = _results.Where(r => r.NeedsPassword && File.Exists(r.FilePath)).ToList();
+        retry.Remove(row);
+        retry.Insert(0, row);
+        foreach (var r in retry) _results.Remove(r);
+        SummaryBar.IsOpen = false;
+        Services.Engine.Enqueue(retry.Select(r => r.FilePath).ToList(), TaskSource.User, ArchiveMode.Extract);
     }
 }

@@ -72,12 +72,16 @@ public sealed class SevenZipClient
         return Classify(run, password, isExtract: false);
     }
 
-    public async Task<ArchiveResult> ExtractAsync(string archive, string password, string outputDir, CoverMode cover,
+    /// <summary>
+    /// 解压到 outputDir。总是解压到一个全新的临时文件夹，只有包里自己有重名文件时才会冲突，
+    /// 这时固定自动编号（-aou），不丢任何文件。
+    /// </summary>
+    public async Task<ArchiveResult> ExtractAsync(string archive, string password, string outputDir,
         IEnumerable<string> excludeRules, string? codePage, Action<int>? progress, CancellationToken ct)
     {
         var args = new List<string>
         {
-            "x", "-bsp1", "-bso1", "-bse1", "-sccUTF-8", "-y", CoverSwitch(cover),
+            "x", "-bsp1", "-bso1", "-bse1", "-sccUTF-8", "-y", "-aou",
             "-o" + outputDir.TrimEnd('\\', '/'),
         };
         AddCodePage(args, codePage);
@@ -102,14 +106,6 @@ public sealed class SevenZipClient
         var run = await RunAsync(args, password, OnSegment, ct).ConfigureAwait(false);
         return Classify(run, password, isExtract: true);
     }
-
-    public static string CoverSwitch(CoverMode mode) => mode switch
-    {
-        CoverMode.Skip => "-aos",
-        CoverMode.RenameNew => "-aou",
-        CoverMode.RenameOld => "-aot",
-        _ => "-aoa",
-    };
 
     private static void AddCodePage(List<string> args, string? codePage)
     {

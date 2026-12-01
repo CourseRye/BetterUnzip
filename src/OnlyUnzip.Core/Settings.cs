@@ -3,73 +3,30 @@ using System.Text.Json.Serialization;
 
 namespace OnlyUnzip.Core;
 
-/// <summary>关键词改名规则：在完整文件名中查找并替换，替换内容为空即删除。</summary>
-public sealed class RenameRule
+/// <summary>解压后的整理方式。两种都会放进与压缩包同名的文件夹。</summary>
+public enum ExtractLayoutMode
 {
-    public string Find { get; set; } = string.Empty;
-    public string Replace { get; set; } = string.Empty;
-    public bool IsRegex { get; set; }
-    public bool Enabled { get; set; } = true;
+    /// <summary>去掉只套了一层又一层的空壳文件夹，保留真正的目录结构。</summary>
+    Tidy,
+    /// <summary>所有文件拉到同一层，子文件夹删除，重名的自动编号。</summary>
+    Flatten,
 }
 
-/// <summary>全部设置项。字段默认值与旧版保持一致。</summary>
+/// <summary>全部设置项。界面上能改的只有这几项，其余行为由程序自动决定。</summary>
 public sealed class AppSettings
 {
-    // 通用
-    public ArchiveMode Mode { get; set; } = ArchiveMode.Test;
-    public PreFilterMode PreFilterMode { get; set; } = PreFilterMode.Default;
-    public List<string> BlackList { get; set; } = DefaultBlackList();
-    public List<string> WhiteList { get; set; } = DefaultWhiteList();
-    public bool TryUnknownFiletype { get; set; }
-    public bool ReadPasswordFromFilename { get; set; }
-    public string SevenZipPath { get; set; } = string.Empty;
-    /// <summary>zip 文件名编码：auto 为自动识别，system 为系统默认，其余为代码页数字。</summary>
-    public string ZipCodePage { get; set; } = "auto";
+    /// <summary>
+    /// 处理模式。界面上不再提供“只找密码”，仅供内部和测试使用。
+    /// 不沿用旧名 Mode：旧版设置文件里默认存的是 Test，沿用会让新版悄悄只找密码。
+    /// </summary>
+    public ArchiveMode RunMode { get; set; } = ArchiveMode.Extract;
     public bool TopMost { get; set; }
 
-    // 测试模式与通用的“密码写入文件名”格式
-    public bool WritePasswordToFilenameOnTest { get; set; }
-    public string WriteLeftText { get; set; } = string.Empty;
-    public string WriteRightText { get; set; } = string.Empty;
-    public TextPosition WritePosition { get; set; } = TextPosition.Left;
-
-    // 解压模式
-    public ExtractMode ExtractMode { get; set; } = ExtractMode.Smart;
-    public CoverMode CoverMode { get; set; } = CoverMode.Overwrite;
-    public bool RecursiveExtract { get; set; }
-    public bool OutputFolderEnabled { get; set; }
-    public string OutputFolder { get; set; } = string.Empty;
+    public ExtractLayoutMode Layout { get; set; } = ExtractLayoutMode.Tidy;
+    /// <summary>解压出的压缩包继续解压。换了新名字，让旧设置文件里默认关闭的值不再生效，默认开启。</summary>
+    public bool ExtractNested { get; set; } = true;
     public bool FilterEnabled { get; set; }
-    public List<string> FilterRules { get; set; } = new();
-    public bool BreakFolderEnabled { get; set; }
-    public BreakFolderMode BreakFolderMode { get; set; } = BreakFolderMode.MoveToTop;
-
-    // 解压成功后
-    public bool AfterSuccessEnabled { get; set; }
-    public bool DeleteSourceOnSuccess { get; set; }
-    public bool MoveSourceOnSuccess { get; set; }
-    public string MoveSourceOnSuccessPath { get; set; } = string.Empty;
-    public bool WritePasswordOnSuccess { get; set; }
-    public bool InsertTextOnSuccess { get; set; }
-    public string InsertTextOnSuccessText { get; set; } = string.Empty;
-    public TextPosition InsertTextOnSuccessPosition { get; set; } = TextPosition.Left;
-
-    // 解压失败后
-    public bool AfterFailureEnabled { get; set; }
-    public bool MoveSourceOnFailure { get; set; }
-    public string MoveSourceOnFailurePath { get; set; } = string.Empty;
-    public bool InsertTextOnFailure { get; set; }
-    public string InsertTextOnFailureText { get; set; } = string.Empty;
-    public TextPosition InsertTextOnFailurePosition { get; set; } = TextPosition.Left;
-
-    // 自动改名
-    public bool RenameRulesEnabled { get; set; }
-    public List<RenameRule> RenameRules { get; set; } = new();
-    public bool FixExtension { get; set; } = true;
-
-    // 通知
-    /// <summary>窗口不在前台时，处理完成后发系统通知。</summary>
-    public bool NotifyWhenDone { get; set; } = true;
+    public List<string> FilterRules { get; set; } = new() { "*.txt", "*.html" };
 
     // 监视文件夹
     public bool WatchEnabled { get; set; }
@@ -80,28 +37,8 @@ public sealed class AppSettings
     public int WindowWidth { get; set; } = 520;
     public int WindowHeight { get; set; } = 640;
 
-    /// <summary>是否已执行过旧版数据迁移。</summary>
-    public bool LegacyMigrated { get; set; }
-
     public AppSettings Clone() =>
         JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(this, JsonFile.Options), JsonFile.Options)!;
-
-    public static List<string> DefaultBlackList() => new()
-    {
-        @"\.xls$", @"\.xlsx$", @"\.xlsm$", @"\.doc$", @"\.docx$", @"\.docm$", @"\.ppt$", @"\.pptx$", @"\.pptm$",
-        @"\.csv$", @"\.odt$", @"\.ods$", @"\.odp$", @"\.epub$", @"\.kmz$", @"\.cbz$", @"\.ipa$", @"\.jar$",
-        @"\.war$", @"\.ear$", @"\.aar$", @"\.xpi$", @"\.crx$", @"\.vsix$", @"\.nupkg$", @"\.whl$", @"\.apk$",
-        @"\.exe$", @"\.appx$", @"\.msix$", @"\.aab$", @"\.xapk$", @"\.vpk$", @"\.pck$", @"\.ba2$", @"\.love$",
-        @"\.mcpack$", @"\.mcworld$", @"\.bsa$", @"\.mpq$", @"\.sav$", @"\.dat$", @"\.pak$", @"\.quicksave$",
-        @"\.autosave$",
-    };
-
-    public static List<string> DefaultWhiteList() => new()
-    {
-        @"\.zip$", @"\.xz$", @"\.7z$", @"\.rar$", @"\.tar$", @"\.iso$", @"\.gz$", @"\.arj$", @"\.cramfs$",
-        @"\.bzip2$", @"\.cab$", @"\.dmg$", @"\.wim$", @"\.gzip$", @"\.chm$", @"\.ext$", @"\.ar$", @"\.cpio$",
-        @"\.\d+$", @"\.part\d+$", @"\.z\d+$",
-    };
 }
 
 /// <summary>JSON 文件读写，写入时先写临时文件再替换，避免断电或崩溃导致文件损坏。</summary>

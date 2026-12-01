@@ -3,21 +3,6 @@ namespace OnlyUnzip.Core;
 /// <summary>处理模式：测试密码 / 解压。</summary>
 public enum ArchiveMode { Test, Extract }
 
-/// <summary>文件预筛选模式。</summary>
-public enum PreFilterMode { Default, BlackList, WhiteList }
-
-/// <summary>解压模式。</summary>
-public enum ExtractMode { Smart, SameFolder, Direct }
-
-/// <summary>同名文件冲突时的处理方式。</summary>
-public enum CoverMode { Skip, Overwrite, RenameNew, RenameOld }
-
-/// <summary>解散文件夹的方式。</summary>
-public enum BreakFolderMode { MoveBottom, MoveToTop, MoveFiles }
-
-/// <summary>文本插入位置。</summary>
-public enum TextPosition { Left, Right }
-
 /// <summary>压缩文件在分卷组中的角色。</summary>
 public enum ArchiveRole { Normal, VolumeFirst, VolumeMember }
 
@@ -55,24 +40,24 @@ public sealed record ArchiveResult(ResultKind Kind, string? Password = null, str
         _ => ResultState.Fail,
     };
 
-    /// <summary>界面显示的结果文本，沿用旧版用语。</summary>
+    /// <summary>界面显示的结果文本：说清楚发生了什么，不用 7-Zip 的术语。</summary>
     public string Text => Kind switch
     {
         ResultKind.Success => "成功",
         ResultKind.Skip => string.IsNullOrEmpty(Detail) ? "跳过" : $"跳过：{Detail}",
-        ResultKind.Warning => "文件被占用",
-        ResultKind.WrongPassword => "未找到密码",
-        ResultKind.MissingVolume => "缺失分卷",
-        ResultKind.WrongFiletype => "错误的文件类型",
-        ResultKind.CommandError => "错误的命令行",
+        ResultKind.Warning => "部分文件有问题",
+        ResultKind.WrongPassword => "需要密码",
+        ResultKind.MissingVolume => "缺少分卷",
+        ResultKind.WrongFiletype => "不是压缩包，或文件已损坏",
+        ResultKind.CommandError => "7-Zip 无法处理",
         ResultKind.NotEnoughMemory => "内存或磁盘空间不足",
-        ResultKind.UserStopped => "用户终止操作",
-        _ => "未知错误",
+        ResultKind.UserStopped => "已停止",
+        _ => "解压失败",
     };
 
-    /// <summary>用于显示的密码：没有密码时显示“无密码”。</summary>
+    /// <summary>用于显示的密码：没有密码时为空。</summary>
     public string PasswordText => Kind != ResultKind.Success ? string.Empty
-        : string.IsNullOrEmpty(Password) || Password == Constants.FakePassword ? "无密码" : Password!;
+        : string.IsNullOrEmpty(Password) || Password == Constants.FakePassword ? string.Empty : Password!;
 }
 
 public static class Constants
@@ -103,6 +88,8 @@ public sealed class ArchiveItem
     public ArchiveResult Result { get; set; } = ArchiveResult.Skip();
     public string? ExtractPath { get; set; }
     public DateTime FinishedAt { get; set; }
-    /// <summary>附加说明，例如改名记录。</summary>
+    /// <summary>解压成功后压缩包已移到回收站。</summary>
+    public bool SourceRecycled { get; set; }
+    /// <summary>附加说明，例如压缩包为什么没有移到回收站。</summary>
     public List<string> Notes { get; } = new();
 }

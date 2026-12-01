@@ -1,8 +1,6 @@
-using System.Text.RegularExpressions;
-
 namespace OnlyUnzip.Core;
 
-/// <summary>从拖入的路径中收集文件、预筛选、识别压缩文件并按分卷分组。</summary>
+/// <summary>从拖入的路径中收集文件、识别压缩文件并按分卷分组。</summary>
 public static class FileCollector
 {
     /// <summary>展开路径：文件夹递归取出全部文件，忽略本程序的临时解压文件夹。</summary>
@@ -53,28 +51,12 @@ public static class FileCollector
         }
     }
 
-    /// <summary>按黑白名单预筛选，规则为不区分大小写的正则表达式，作用于文件名。</summary>
-    public static List<string> PreFilter(IEnumerable<string> files, AppSettings s)
+    /// <summary>
+    /// 判断文件是否需要作为压缩包处理：扩展名是压缩格式，或者文件开头就是压缩数据（扩展名被改过也能认出）。
+    /// docx、apk 这类内部是 zip 结构的文件一律排除。
+    /// </summary>
+    public static bool IsArchive(string file)
     {
-        if (s.PreFilterMode == PreFilterMode.Default) return files.ToList();
-        var rules = (s.PreFilterMode == PreFilterMode.BlackList ? s.BlackList : s.WhiteList)
-            .Select(TryRegex).Where(r => r is not null).Cast<Regex>().ToList();
-        bool Hit(string f) => rules.Any(r => r.IsMatch(Path.GetFileName(f)));
-        return s.PreFilterMode == PreFilterMode.BlackList
-            ? files.Where(f => !Hit(f)).ToList()
-            : files.Where(Hit).ToList();
-    }
-
-    private static Regex? TryRegex(string pattern)
-    {
-        try { return new Regex(pattern, RegexOptions.IgnoreCase); }
-        catch (ArgumentException) { return null; }
-    }
-
-    /// <summary>判断文件是否需要作为压缩文件处理。</summary>
-    public static bool IsArchive(string file, AppSettings s)
-    {
-        if (s.TryUnknownFiletype) return true;
         var name = Path.GetFileName(file);
         if (ArchiveNaming.IsExcluded(name)) return false;
         if (ArchiveNaming.IsArchiveByName(name)) return true;

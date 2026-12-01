@@ -13,6 +13,8 @@ public sealed class RunSummary
     public int Total => Success + Fail + Skip;
     public bool Stopped { get; set; }
     public TimeSpan Elapsed { get; set; }
+    /// <summary>停止时还没处理完的路径，用来“继续剩下的”。</summary>
+    public List<string> Remaining { get; } = new();
     public Dictionary<string, int> ByResult { get; } = new();
 
     public override string ToString()
@@ -95,26 +97,43 @@ public sealed class TaskEngine : IProgressSink
         QueueChanged?.Invoke(QueuedBatches);
     }
 
-    /// <summary>立即终止：结束当前的 7-Zip 进程，清空队列。</summary>
+    /// <summary>
+    /// 立即停止：结束当前的 7-Zip 进程，清空队列。
+    /// 正在解压的内容在临时文件夹里，会被删掉，不会留下半成品。
+    /// 没处理的文件记在本轮统计的 Remaining 里，可以继续。
+    /// </summary>
     public void StopNow()
     {
         lock (_lock)
         {
-            _queue.Clear();
+            if (_worker is null) return;
+            KeepQueuedLocked();
             _stopNow.Cancel();
         }
         QueueChanged?.Invoke(0);
     }
 
-    /// <summary>当前文件处理完成后终止，清空队列。</summary>
+    /// <summary>当前文件处理完成后停止，其余同 StopNow。</summary>
     public void StopAfterCurrent()
     {
         lock (_lock)
         {
-            _queue.Clear();
+            if (_worker is null) return;
+            KeepQueuedLocked();
             _stopAfterCurrent = true;
         }
         QueueChanged?.Invoke(0);
+    }
+
+    private void KeepQueuedLocked()
+    {
+        foreach (var b in _queue) _summary.Remaining.AddRange(b.Paths);
+        _queue.Clear();
+    }
+
+    private void KeepRemaining(IEnumerable<string> paths)
+    {
+        lock (_lock) _summary.Remaining.AddRange(paths);
     }
 
     /// <summary>监视文件夹用：判断路径是否是本程序最近改名、解压或移动产生的，避免重复处理。</summary>
@@ -195,108 +214,65 @@ public sealed class TaskEngine : IProgressSink
     private async Task ProcessBatchAsync(Batch batch)
     {
         var s = _settings.Snapshot();
-        if (batch.Mode is { } mode) s.Mode = mode;
+        if (batch.Mode is { } mode) s.RunMode = mode;
         var client = new SevenZipClient(_sevenZipPath(s));
         if (!client.IsAvailable)
         {
-            Notice?.Invoke($"7-Zip 路径无效：{client.ExePath}");
+            Notice?.Invoke("找不到 7-Zip，请重新下载 BetterUnzip");
             return;
         }
 
-        Step("搜索文件中...");
+        Step("准备");
         var files = FileCollector.ExpandPaths(batch.Paths);
-        var preSkipped = new List<ArchiveItem>();
-
-        if (s.RenameRulesEnabled && s.RenameRules.Count > 0)
-        {
-            Step("按规则改名中...");
-            for (var i = 0; i < files.Count; i++)
-            {
-                var r = Renamer.ApplyKeywordRules(files[i], s.RenameRules);
-                if (r.Conflict)
-                {
-                    var skipped = new ArchiveItem(files[i], ArchiveRole.Normal, new[] { files[i] })
-                    {
-                        Result = ArchiveResult.Skip(r.Note),
-                        FinishedAt = DateTime.Now,
-                    };
-                    preSkipped.Add(skipped);
-                    files.RemoveAt(i--);
-                    continue;
-                }
-                if (r.Path != files[i]) Touch(r.Path);
-                files[i] = r.Path;
-            }
-        }
-
-        var notes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (s.FixExtension)
-        {
-            for (var i = 0; i < files.Count; i++)
-            {
-                if (!Renamer.NeedsExtensionFix(files[i])) continue;
-                Step("检查扩展名...");
-                var probe = await client.ListAsync(files[i], Constants.FakePassword, null, _stopNow.Token)
-                    .ConfigureAwait(false);
-                if (probe.Result.Kind is not (ResultKind.Success or ResultKind.WrongPassword)) continue;
-                var r = Renamer.FixExtension(files[i]);
-                if (r.Note is not null) notes[r.Path] = r.Note;
-                if (r.Path != files[i]) Touch(r.Path);
-                files[i] = r.Path;
-            }
-        }
-
-        Step("检查文件类型中...");
-        var candidates = FileCollector.PreFilter(files, s);
-        var archives = candidates.Where(f => FileCollector.IsArchive(f, s)).ToList();
-        var items = FileCollector.Group(archives);
-        foreach (var item in items)
-            foreach (var m in item.Members)
-                if (notes.TryGetValue(m, out var note)) item.Notes.Add(note);
-
-        foreach (var skipped in preSkipped) Finish(skipped, s);
-
+        var items = FileCollector.Group(files.Where(FileCollector.IsArchive));
         if (items.Count == 0)
         {
-            if (batch.Source is TaskSource.User or TaskSource.CommandLine && preSkipped.Count == 0)
-                Notice?.Invoke("没有需要处理的压缩文件");
+            if (batch.Source is TaskSource.User or TaskSource.CommandLine)
+                Notice?.Invoke("没有找到压缩包");
             return;
         }
 
         var extractedForRecursion = new List<string>();
         for (var index = 0; index < items.Count; index++)
         {
-            if (_stopNow.IsCancellationRequested || _stopAfterCurrent) break;
+            if (_stopNow.IsCancellationRequested || _stopAfterCurrent)
+            {
+                KeepRemaining(items.Skip(index).Select(i => i.FilePath));
+                break;
+            }
             var item = items[index];
             ItemStarted?.Invoke(index + 1, items.Count, item.FilePath);
             var processor = new ArchiveProcessor(client, s, this);
-            var list = BuildCandidates(item, s);
+            var list = BuildCandidates();
             try
             {
                 var (result, main, all) = await processor.ProcessAsync(item, list, _stopNow.Token).ConfigureAwait(false);
                 item.Result = result;
                 item.ExtractPath = main;
                 foreach (var p in all) Touch(p);
-                if (result.IsSuccess && s.Mode == ArchiveMode.Extract) extractedForRecursion.AddRange(all);
+                if (result.IsSuccess && s.RunMode == ArchiveMode.Extract) extractedForRecursion.AddRange(all);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
             {
                 item.Result = ArchiveResult.Fail(ResultKind.UnknownError, e.Message);
             }
 
+            // 停止时被打断的这个文件也算没处理完
+            if (item.Result.Kind == ResultKind.UserStopped) KeepRemaining(new[] { item.FilePath });
             PostProcess(item, s);
             Finish(item, s);
         }
 
-        if (s.Mode == ArchiveMode.Extract && s.RecursiveExtract && extractedForRecursion.Count > 0 &&
-            batch.Depth < MaxRecursiveDepth && !_stopNow.IsCancellationRequested && !_stopAfterCurrent)
-        {
+        if (s.RunMode != ArchiveMode.Extract || !s.ExtractNested || extractedForRecursion.Count == 0 ||
+            batch.Depth >= MaxRecursiveDepth) return;
+        if (_stopNow.IsCancellationRequested || _stopAfterCurrent)
+            KeepRemaining(extractedForRecursion);
+        else
             lock (_lock) _queue.AddFirst(new Batch(extractedForRecursion, TaskSource.Recursive, batch.Depth + 1, ArchiveMode.Extract));
-        }
     }
 
-    /// <summary>候选密码顺序：本次运行中成功过的 → 临时密码 → 文件名中的密码 → 密码本（使用次数多的在前）。</summary>
-    private List<string> BuildCandidates(ArchiveItem item, AppSettings s)
+    /// <summary>候选密码顺序：本次运行中成功过的 → 临时密码 → 密码本（使用次数多的在前）。</summary>
+    private List<string> BuildCandidates()
     {
         var result = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal) { Constants.FakePassword, string.Empty };
@@ -307,85 +283,51 @@ public sealed class TaskEngine : IProgressSink
         }
         lock (_sessionPasswords) AddRange(_sessionPasswords.ToList());
         AddRange(TempPasswords);
-        if (s.ReadPasswordFromFilename)
-            AddRange(FilenamePasswords.Extract(ArchiveNaming.GetTitle(Path.GetFileName(item.FilePath))));
         AddRange(_passwords.GetOrdered());
         return result;
     }
 
-    private void PostProcess(ArchiveItem item, AppSettings s)
+    /// <summary>
+    /// 解压成功后把压缩包移到回收站；失败时不动。
+    /// 网络位置和 U 盘没有回收站，系统会直接永久删除，这时保留压缩包并说明。
+    /// </summary>
+    private static void PostProcess(ArchiveItem item, AppSettings s)
     {
-        var r = item.Result;
+        if (s.RunMode != ArchiveMode.Extract || !item.Result.IsSuccess) return;
+        if (!FileOps.HasRecycleBin(item.FilePath))
+        {
+            item.Notes.Add("这个位置没有回收站，压缩包已保留");
+            return;
+        }
         try
         {
-            if (s.Mode == ArchiveMode.Test)
-            {
-                if (r.IsSuccess && s.WritePasswordToFilenameOnTest && r.Password is not null)
-                    item.Members = TouchAll(Renamer.WritePassword(item.Members, r.Password, s));
-                return;
-            }
-
-            if (r.IsSuccess && s.AfterSuccessEnabled)
-            {
-                if (s.DeleteSourceOnSuccess)
-                {
-                    Step("删除源文件...");
-                    foreach (var m in item.Members) FileOps.DeleteToRecycleBin(m);
-                }
-                if (s.MoveSourceOnSuccess && !string.IsNullOrWhiteSpace(s.MoveSourceOnSuccessPath))
-                    item.Members = MoveMembers(item.Members, s.MoveSourceOnSuccessPath);
-                if (s.WritePasswordOnSuccess && r.Password is not null)
-                    item.Members = TouchAll(Renamer.WritePassword(item.Members, r.Password, s));
-                if (s.InsertTextOnSuccess)
-                    item.Members = TouchAll(Renamer.InsertText(item.Members, s.InsertTextOnSuccessText, s.InsertTextOnSuccessPosition));
-            }
-            else if (!r.IsSuccess && r.Kind != ResultKind.UserStopped && r.Kind != ResultKind.Skip && s.AfterFailureEnabled)
-            {
-                if (s.MoveSourceOnFailure && !string.IsNullOrWhiteSpace(s.MoveSourceOnFailurePath))
-                    item.Members = MoveMembers(item.Members, s.MoveSourceOnFailurePath);
-                if (s.InsertTextOnFailure)
-                    item.Members = TouchAll(Renamer.InsertText(item.Members, s.InsertTextOnFailureText, s.InsertTextOnFailurePosition));
-            }
+            foreach (var m in item.Members) FileOps.DeleteToRecycleBin(m);
+            item.SourceRecycled = true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            item.Notes.Add("源文件后续处理失败：" + e.Message);
+            item.Notes.Add("压缩包没能移到回收站：" + e.Message);
         }
-    }
-
-    private List<string> MoveMembers(IReadOnlyList<string> members, string target)
-    {
-        var moved = new List<string>();
-        foreach (var m in members)
-        {
-            if (!File.Exists(m)) { moved.Add(m); continue; }
-            var dest = FileOps.MoveInto(m, target);
-            Touch(dest);
-            moved.Add(dest);
-        }
-        return moved;
-    }
-
-    private List<string> TouchAll(List<string> paths)
-    {
-        foreach (var p in paths) Touch(p);
-        return paths;
     }
 
     private void Finish(ArchiveItem item, AppSettings s)
     {
         item.FinishedAt = DateTime.Now;
         var r = item.Result;
-        lock (_lock)
+        // 停止时被打断的文件不算失败，它记在“剩下的”里，可以继续
+        if (r.Kind != ResultKind.UserStopped)
         {
-            switch (r.State)
+            lock (_lock)
             {
-                case ResultState.Success: _summary.Success++; break;
-                case ResultState.Fail: _summary.Fail++; break;
-                default: _summary.Skip++; break;
+                switch (r.State)
+                {
+                    case ResultState.Success: _summary.Success++; break;
+                    case ResultState.Fail: _summary.Fail++; break;
+                    default: _summary.Skip++; break;
+                }
+                var key = r.Kind == ResultKind.Skip ? "跳过" : r.Text;
+                _summary.ByResult[key] = _summary.ByResult.GetValueOrDefault(key) + 1;
             }
-            _summary.ByResult[r.Kind == ResultKind.Skip ? "跳过" : r.Text] =
-                _summary.ByResult.GetValueOrDefault(r.Kind == ResultKind.Skip ? "跳过" : r.Text) + 1;
         }
 
         if (r.IsSuccess && r.Password is { } pw && pw != Constants.FakePassword)
@@ -399,9 +341,9 @@ public sealed class TaskEngine : IProgressSink
             _passwords.IncreaseUseCount(new[] { pw });
         }
 
-        try { _history.Add(HistoryRecord.From(item, s.Mode)); }
+        try { _history.Add(HistoryRecord.From(item, s.RunMode)); }
         catch (IOException) { }
-        ItemFinished?.Invoke(item, s.Mode);
+        ItemFinished?.Invoke(item, s.RunMode);
     }
 
     // ---------- IProgressSink ----------

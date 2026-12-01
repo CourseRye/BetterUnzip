@@ -130,16 +130,6 @@ public sealed class Tests
         True(ArchiveNaming.IsExcluded("x.docx"), "docx 应被排除");
     }
 
-    public void T_FilenamePasswords()
-    {
-        var a = FilenamePasswords.Extract("解压密码123 从文件名中读取密码");
-        True(a.Contains("123"), "应提取 123：" + string.Join(",", a));
-        var b = FilenamePasswords.Extract("资源合集 #abc");
-        True(b.Contains("abc"), "末尾的 #abc 应能提取：" + string.Join(",", b));
-        var c = FilenamePasswords.Extract("合集【pass1】(pass2) PW:xyz 结尾");
-        True(c.Contains("pass1") && c.Contains("pass2") && c.Contains("xyz"), string.Join(",", c));
-    }
-
     public void T_PasswordImport_TrimsAndKeepsRaw()
     {
         var list = PasswordImport.ParseText("abc\r\n  def  \n\n");
@@ -150,7 +140,7 @@ public sealed class Tests
         Eq("p1,p2", string.Join(",", fromFile));
     }
 
-    // ---------- 旧版数据迁移 ----------
+    // ---------- 旧版密码本 ----------
 
     public void T_Pickle_AllProtocols()
     {
@@ -179,32 +169,6 @@ public sealed class Tests
         True(!File.Exists(marker), "导入时也不应执行代码");
     }
 
-    public void T_Migration_Full()
-    {
-        var env = MakeEnv();
-        var report = LegacyMigrator.Migrate(Path.Combine(Fixtures, "legacy", "dir"), env.Settings, env.Passwords, env.History);
-        True(report.Settings, "设置应导入");
-        Eq(3, report.Passwords, "密码数");
-        Eq(3, report.History, "历史数");
-        var s = env.Settings.Snapshot();
-        Eq(ArchiveMode.Extract, s.Mode);
-        Eq(ExtractMode.SameFolder, s.ExtractMode);
-        Eq(CoverMode.RenameNew, s.CoverMode);
-        True(s.BreakFolderEnabled, "解散文件夹");
-        Eq(BreakFolderMode.MoveFiles, s.BreakFolderMode);
-        Eq(TextPosition.Right, s.WritePosition);
-        Eq("[", s.WriteLeftText);
-        Eq("广告.*|*.html", string.Join("|", s.FilterRules));
-        Eq(PreFilterMode.WhiteList, s.PreFilterMode);
-        Eq(2, s.WhiteList.Count);
-        True(s.RecursiveExtract && s.TopMost && s.LegacyMigrated, "开关");
-        Eq("123", env.Passwords.GetOrdered()[0], "使用次数最多的排第一");
-        var all = env.History.Query();
-        Eq(3, all.Count);
-        Eq("D:/下载/b.zip", all[0].FilePath, "按时间倒序");
-        Eq(ResultState.Fail, all[0].State);
-    }
-
     // ---------- zip 编码 ----------
 
     public void T_ZipEncoding()
@@ -221,7 +185,7 @@ public sealed class Tests
     {
         // Linux 版 7-Zip 不支持非 UTF-8 代码页，会写出无法读取的原始字节文件名，此项只在 Windows 上验证
         if (!OperatingSystem.IsWindows()) return;
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.SameFolder; });
+        var env = MakeEnv(s => { s.RunMode = ArchiveMode.Extract; });
         var src = Path.Combine(_work, "sjis.zip");
         File.Copy(Path.Combine(Fixtures, "zipenc", "sjis.zip"), src);
         var (summary, items) = await Run(env, src);
@@ -273,10 +237,11 @@ public sealed class Tests
         Eq(ResultKind.UserStopped, result.Kind);
     }
 
-    public async Task T_Test_PasswordFromFilename()
+    public async Task T_Test_PasswordFromBook()
     {
         var file = CopyAsset("解压密码123 从文件名中读取密码.7z");
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Test; s.ReadPasswordFromFilename = true; });
+        var env = MakeEnv(s => s.RunMode = ArchiveMode.Test);
+        env.Passwords.Add(new[] { "x", "123" });
         var (summary, items) = await Run(env, file);
         Eq(1, summary.Success, "成功数");
         Eq("123", items[0].Result.Password);
@@ -286,7 +251,7 @@ public sealed class Tests
     public async Task T_Test_WrongPasswordWithoutSource()
     {
         var file = CopyAsset("解压密码123 从文件名中读取密码.7z");
-        var env = MakeEnv(s => s.Mode = ArchiveMode.Test);
+        var env = MakeEnv(s => s.RunMode = ArchiveMode.Test);
         env.Passwords.Add(new[] { "x1", "x2", "x3" });
         var (_, items) = await Run(env, file);
         Eq(ResultKind.WrongPassword, items[0].Result.Kind);
@@ -296,7 +261,7 @@ public sealed class Tests
     {
         var src = WriteFile("src/data.txt", new string('a', 5000));
         var archive = await MakeArchive(Out("he.7z"), new[] { src }, "right pw", encryptHeaders: true);
-        var env = MakeEnv(s => s.Mode = ArchiveMode.Test);
+        var env = MakeEnv(s => s.RunMode = ArchiveMode.Test);
         env.Passwords.Add(Enumerable.Range(0, 40).Select(i => "wrong" + i).Append("right pw"));
         var (_, items) = await Run(env, archive);
         Eq("right pw", items[0].Result.Password);
@@ -310,7 +275,7 @@ public sealed class Tests
         var archive = Out("mixed.zip");
         await MakeArchive(archive, new[] { plain }, type: "zip");
         await MakeArchive(archive, new[] { secret }, password: "zipPW", type: "zip");
-        var env = MakeEnv(s => s.Mode = ArchiveMode.Test);
+        var env = MakeEnv(s => s.RunMode = ArchiveMode.Test);
         env.Passwords.Add(new[] { "nope", "zipPW" });
         var (_, items) = await Run(env, archive);
         Eq("zipPW", items[0].Result.Password);
@@ -319,19 +284,10 @@ public sealed class Tests
     public async Task T_Test_NoPassword()
     {
         var file = CopyAsset("测试模式 将密码写入文件名（无密码）.zip");
-        var env = MakeEnv(s => s.Mode = ArchiveMode.Test);
+        var env = MakeEnv(s => s.RunMode = ArchiveMode.Test);
         var (_, items) = await Run(env, file);
         True(items[0].Result.IsSuccess, items[0].Result.Text);
-        Eq("无密码", items[0].Result.PasswordText);
-    }
-
-    public async Task T_Test_WritePasswordToFilename()
-    {
-        var file = CopyAsset("测试模式 将密码写入文件名（123）.7z");
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Test; s.WritePasswordToFilenameOnTest = true; });
-        env.Passwords.Add(new[] { "123" });
-        await Run(env, file);
-        True(File.Exists(Out("123 测试模式 将密码写入文件名（123）.7z")), string.Join(",", Directory.GetFiles(_work).Select(Path.GetFileName)));
+        Eq("", items[0].Result.PasswordText, "无密码时不显示密码");
     }
 
     public async Task T_SpecialCharacterPassword()
@@ -339,130 +295,107 @@ public sealed class Tests
         var pw = "a\"b c%PATH%&^|<>";
         var src = WriteFile("src/x.txt", "hello");
         var archive = await MakeArchive(Out("special.7z"), new[] { src }, pw, encryptHeaders: true);
-        var env = MakeEnv(s => s.Mode = ArchiveMode.Extract);
+        var env = MakeEnv(s => s.RunMode = ArchiveMode.Extract);
         env.Passwords.Add(new[] { "other", pw });
         var (_, items) = await Run(env, archive);
         Eq(pw, items[0].Result.Password, items[0].Result.Text + items[0].Result.Detail);
-        True(File.Exists(Out("x.txt")), "应解压出 x.txt");
+        True(File.Exists(Out("special/x.txt")), "应解压到同名文件夹");
     }
 
     public async Task T_FileNameWithShellCharacters()
     {
         var src = WriteFile("src/x.txt", "hello");
         var archive = await MakeArchive(Out("100%PATH% & ^ (1).7z"), new[] { src });
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.SameFolder; });
+        var env = MakeEnv(s => { s.RunMode = ArchiveMode.Extract; });
         var (_, items) = await Run(env, archive);
         True(items[0].Result.IsSuccess, items[0].Result.Text + items[0].Result.Detail);
         True(File.Exists(Out("100%PATH% & ^ (1)/x.txt")), "同名文件夹应保留原名");
     }
 
-    // ---------- 解压模式 ----------
+    // ---------- 整理方式 ----------
 
-    public async Task T_Smart_SingleFileChain()
+    private void NoTempLeft() =>
+        True(!Directory.EnumerateDirectories(_work).Any(d => Path.GetFileName(d).StartsWith(Constants.TempFolderPrefix)), "临时文件夹应删除");
+
+    public async Task T_Tidy_SingleFileChain()
     {
         var file = CopyAsset("智能解压测试（单文件）.zip");
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.Smart; });
+        var env = MakeEnv();
         var (_, items) = await Run(env, file);
-        True(File.Exists(Out("智能解压单文件测试成功.txt")), "单文件应直接放出");
-        Eq(Out("智能解压单文件测试成功.txt"), items[0].ExtractPath);
-        True(!Directory.EnumerateDirectories(_work).Any(d => Path.GetFileName(d).StartsWith(Constants.TempFolderPrefix)), "临时文件夹应删除");
+        True(File.Exists(Out("智能解压测试（单文件）/智能解压单文件测试成功.txt")), "单个文件也放进同名文件夹，去掉中间的空壳");
+        Eq(Out("智能解压测试（单文件）"), items[0].ExtractPath);
+        NoTempLeft();
     }
 
-    public async Task T_Smart_DoubleFolder()
+    public async Task T_Tidy_NestedFolders()
+    {
+        var file = CopyAsset("解散文件夹测试（移动到顶层目录）.zip");
+        var env = MakeEnv();
+        await Run(env, file);
+        var dest = Out("解散文件夹测试（移动到顶层目录）");
+        True(File.Exists(Path.Combine(dest, "新建文本文档.txt")) && File.Exists(Path.Combine(dest, "新建文本文档 (2).txt")),
+            "资料/外层/中间/{x,y} 应变成 资料/{x,y}：" + string.Join(",", Directory.GetFileSystemEntries(dest).Select(Path.GetFileName)));
+        Eq(0, Directory.GetDirectories(dest).Length, "不应留下空壳文件夹");
+    }
+
+    public async Task T_Tidy_KeepsRealStructure()
     {
         var file = CopyAsset("智能解压测试（双目录）.zip");
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.Smart; });
+        var env = MakeEnv();
         await Run(env, file);
-        True(Directory.Exists(Out("智能解压双目录测试成功")), "应移出含多个项目的文件夹");
+        var dest = Out("智能解压测试（双目录）");
+        True(File.Exists(Path.Combine(dest, "层级2", "新建文本文档.txt")), "第一层有多个项目时保留其下的结构");
+        True(Directory.Exists(Path.Combine(dest, "层级2-2")), "空文件夹也是原有结构的一部分");
     }
 
-    public async Task T_Smart_MultipleTopItems()
+    public async Task T_Tidy_MultipleTopItems()
     {
         var a = WriteFile("src/a.txt", "a");
         var b = WriteFile("src/b.txt", "b");
         var archive = await MakeArchive(Out("多项.7z"), new[] { a, b });
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.Smart; });
+        var env = MakeEnv();
         await Run(env, archive);
         True(File.Exists(Out("多项/a.txt")) && File.Exists(Out("多项/b.txt")), "顶层多个项目应放入同名文件夹");
     }
 
-    public async Task T_SameFolder_SameNameUnwrap()
+    public async Task T_Tidy_TwoTopFolders()
     {
-        var file = CopyAsset("解压到同名目录测试（单目录与压缩文件同名）.zip");
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.SameFolder; });
+        var file = CopyAsset("直接解压测试（双目录）.zip");
+        var env = MakeEnv();
         await Run(env, file);
-        True(File.Exists(Out("解压到同名目录测试（单目录与压缩文件同名）/新建文本文档.txt")), "同名单层应去掉");
+        True(File.Exists(Out("直接解压测试（双目录）/直接解压测试双目录成功1/新建文本文档.txt")), "两个文件夹都放进同名文件夹");
+        True(Directory.Exists(Out("直接解压测试（双目录）/直接解压测试双目录成功2")), "第二个文件夹");
     }
 
-    public async Task T_SameFolder_DifferentName()
-    {
-        var file = CopyAsset("解压到同名目录测试（单目录不同名）.zip");
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.SameFolder; });
-        await Run(env, file);
-        True(File.Exists(Out("解压到同名目录测试（单目录不同名）/解压到同名目录测试（单目录与压缩文件不同名）/新建文本文档.txt")), "不同名的文件夹应保留");
-    }
-
-    public async Task T_SameFolder_ExistingFolderGetsNumber()
+    public async Task T_Tidy_ExistingFolderGetsNumber()
     {
         var file = CopyAsset("解压到同名目录测试（单文件不同名）.zip");
         Directory.CreateDirectory(Out("解压到同名目录测试（单文件不同名）"));
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.SameFolder; });
+        var env = MakeEnv();
         await Run(env, file);
         True(Directory.Exists(Out("解压到同名目录测试（单文件不同名） (1)")), "已存在同名文件夹时应编号");
     }
 
-    public async Task T_Direct_TwoFolders()
+    public async Task T_Flatten()
     {
-        var file = CopyAsset("直接解压测试（双目录）.zip");
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.Direct; });
+        var file = CopyAsset("解散文件夹测试（移动文件）.zip");
+        var env = MakeEnv(s => s.Layout = ExtractLayoutMode.Flatten);
         var (_, items) = await Run(env, file);
-        True(Directory.Exists(Out("直接解压测试双目录成功1")) && Directory.Exists(Out("直接解压测试双目录成功2")), "两个文件夹应直接放出");
-        Eq(_work, items[0].ExtractPath!.TrimEnd(Path.DirectorySeparatorChar), "多项时结果路径为目标文件夹");
+        var dest = items[0].ExtractPath!;
+        Eq(Out("解散文件夹测试（移动文件）"), dest);
+        Eq(0, Directory.GetDirectories(dest).Length, "不应再有子文件夹");
+        Eq(3, Directory.GetFiles(dest).Length, "文件应全部平铺：" + string.Join(",", Directory.GetFiles(dest).Select(Path.GetFileName)));
+        NoTempLeft();
     }
 
-    public async Task T_OutputFolder()
+    public async Task T_Flatten_SameNamesGetNumbers()
     {
-        var file = CopyAsset("解压删除原文件测试.zip");
-        var output = Out("输出");
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.OutputFolderEnabled = true; s.OutputFolder = output; });
-        await Run(env, file);
-        True(File.Exists(Path.Combine(output, "新建文本文档.txt")), "应解压到指定目录（智能解压会放出单个文件）");
-    }
-
-    // ---------- 解散文件夹 ----------
-
-    private async Task<string> BreakTest(string asset, BreakFolderMode mode)
-    {
-        var file = CopyAsset(asset);
-        var env = MakeEnv(s =>
-        {
-            s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.SameFolder;
-            s.BreakFolderEnabled = true; s.BreakFolderMode = mode;
-        });
-        var (_, items) = await Run(env, file);
-        True(items[0].Result.IsSuccess, items[0].Result.Text + items[0].Result.Detail);
-        return items[0].ExtractPath!;
-    }
-
-    public async Task T_Break_MoveFiles()
-    {
-        var path = await BreakTest("解散文件夹测试（移动文件）.zip", BreakFolderMode.MoveFiles);
-        True(Directory.GetDirectories(path).Length == 0, "不应再有子文件夹");
-        True(Directory.GetFiles(path).Length >= 2, "文件应全部平铺：" + string.Join(",", Directory.GetFiles(path).Select(Path.GetFileName)));
-    }
-
-    public async Task T_Break_MoveToTop()
-    {
-        var path = await BreakTest("解散文件夹测试（移动到顶层目录）.zip", BreakFolderMode.MoveToTop);
-        True(!Directory.Exists(Path.Combine(path, "层级1")), "中间层应删除");
-        True(Directory.EnumerateFileSystemEntries(path).Count() >= 2, "底层内容应移到顶层");
-    }
-
-    public async Task T_Break_MoveBottom()
-    {
-        var path = await BreakTest("解散文件夹测试（移动底层目录）.zip", BreakFolderMode.MoveBottom);
-        Eq("解散文件夹移动底层目录测试成功", Path.GetFileName(path));
-        True(!Directory.Exists(Out("解散文件夹测试（移动底层目录）")), "原外层文件夹应删除");
+        var a = WriteFile("src/一/同名.txt", "1");
+        var b = WriteFile("src/二/同名.txt", "2");
+        var archive = await MakeArchive(Out("重名.7z"), new[] { Path.GetDirectoryName(a)!, Path.GetDirectoryName(b)! });
+        var env = MakeEnv(s => s.Layout = ExtractLayoutMode.Flatten);
+        await Run(env, archive);
+        Eq(2, Directory.GetFiles(Out("重名")).Length, "重名文件都应保留：" + string.Join(",", Directory.GetFiles(Out("重名")).Select(Path.GetFileName)));
     }
 
     // ---------- 过滤、递归、分卷、后续处理 ----------
@@ -472,7 +405,7 @@ public sealed class Tests
         var file = CopyAsset("文件过滤测试.zip");
         var env = MakeEnv(s =>
         {
-            s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.SameFolder;
+            s.RunMode = ArchiveMode.Extract;
             s.FilterEnabled = true; s.FilterRules = new() { "*.xls*" };
         });
         var (_, items) = await Run(env, file);
@@ -483,7 +416,7 @@ public sealed class Tests
     public async Task T_Recursive()
     {
         var file = CopyAsset("递归解压测试.zip");
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.RecursiveExtract = true; s.ExtractMode = ExtractMode.SameFolder; });
+        var env = MakeEnv();
         var (summary, items) = await Run(env, file);
         True(items.Count >= 2, $"应递归处理嵌套压缩包，实际 {items.Count} 个");
         True(items.All(i => i.Result.IsSuccess), string.Join(",", items.Select(i => i.Result.Text)));
@@ -500,18 +433,16 @@ public sealed class Tests
         await MakeArchive(Out("vol.7z"), new[] { big }, "vpw", volumeSize: "100k");
         var vols = Directory.GetFiles(_work, "vol.7z.*");
         True(vols.Length >= 3, "应生成多个分卷");
-        var env = MakeEnv(s =>
-        {
-            s.Mode = ArchiveMode.Extract; s.AfterSuccessEnabled = true; s.DeleteSourceOnSuccess = true;
-        });
+        var env = MakeEnv();
         env.Passwords.Add(new[] { "vpw" });
         // 只拖入中间一个分卷，也应找到整组并处理
         var (summary, items) = await Run(env, vols.OrderBy(v => v).ElementAt(1));
         Eq(1, items.Count, "分卷应合并为一个任务");
         True(items[0].Result.IsSuccess, items[0].Result.Text);
         Eq(vols.Length, items[0].Members.Count, "成员数");
-        True(File.Exists(Out("big.bin")), "应解压出文件");
-        Eq(0, Directory.GetFiles(_work, "vol.7z.*").Length, "所有分卷都应删除");
+        True(File.Exists(Out("vol/big.bin")), "应解压出文件");
+        Eq(0, Directory.GetFiles(_work, "vol.7z.*").Length, "成功后所有分卷都应移到回收站");
+        True(items[0].SourceRecycled, "应标记已移到回收站");
         Eq(1, summary.Success);
     }
 
@@ -523,127 +454,64 @@ public sealed class Tests
         File.WriteAllBytes(big, bytes);
         await MakeArchive(Out("mv.7z"), new[] { big }, volumeSize: "100k");
         File.Delete(Out("mv.7z.002"));
-        var env = MakeEnv(s => s.Mode = ArchiveMode.Extract);
+        var env = MakeEnv(s => s.RunMode = ArchiveMode.Extract);
         var (_, items) = await Run(env, Out("mv.7z.001"));
         True(!items[0].Result.IsSuccess, "缺少分卷不应成功");
         True(!Directory.EnumerateDirectories(_work).Any(d => Path.GetFileName(d).StartsWith(Constants.TempFolderPrefix)), "失败时临时文件夹应删除");
     }
 
-    public async Task T_FailureActions()
+    public async Task T_FailureKeepsSource()
     {
         var file = CopyAsset("解压密码123 从文件名中读取密码.7z");
-        var failDir = Out("失败");
-        var env = MakeEnv(s =>
-        {
-            s.Mode = ArchiveMode.Extract; s.AfterFailureEnabled = true;
-            s.MoveSourceOnFailure = true; s.MoveSourceOnFailurePath = failDir;
-            s.InsertTextOnFailure = true; s.InsertTextOnFailureText = "[失败]"; s.InsertTextOnFailurePosition = TextPosition.Left;
-        });
-        await Run(env, file);
-        True(File.Exists(Path.Combine(failDir, "[失败]解压密码123 从文件名中读取密码.7z")),
-            string.Join(",", Directory.Exists(failDir) ? Directory.GetFiles(failDir).Select(Path.GetFileName) : Array.Empty<string>()));
+        var env = MakeEnv();
+        var (_, items) = await Run(env, file);
+        Eq(ResultKind.WrongPassword, items[0].Result.Kind);
+        True(File.Exists(file), "失败时压缩包保持不动");
+        True(!items[0].SourceRecycled, "失败时不应移到回收站");
     }
 
-    public async Task T_SuccessActions_MoveAndInsert()
-    {
-        var file = CopyAsset("解压删除原文件测试.zip");
-        var done = Out("完成");
-        var env = MakeEnv(s =>
-        {
-            s.Mode = ArchiveMode.Extract; s.AfterSuccessEnabled = true;
-            s.MoveSourceOnSuccess = true; s.MoveSourceOnSuccessPath = done;
-            s.InsertTextOnSuccess = true; s.InsertTextOnSuccessText = "_ok"; s.InsertTextOnSuccessPosition = TextPosition.Right;
-        });
-        await Run(env, file);
-        True(File.Exists(Path.Combine(done, "解压删除原文件测试_ok.zip")), "应移动并在右侧加文本");
-    }
+    // ---------- 扩展名不对的压缩包：不改名，直接按内容解压 ----------
 
-    // ---------- 自动改名 ----------
-
-    public async Task T_KeywordRename_ThenExtract()
-    {
-        var src = WriteFile("src/k.txt", "k");
-        var archive = await MakeArchive(Out("资源.7z"), new[] { src });
-        var disguised = Out("资源.7z删除");
-        File.Move(archive, disguised);
-        var env = MakeEnv(s =>
-        {
-            s.Mode = ArchiveMode.Extract; s.RenameRulesEnabled = true;
-            s.RenameRules = new() { new RenameRule { Find = "删除", Replace = "" } };
-            s.FixExtension = false;
-        });
-        var (_, items) = await Run(env, disguised);
-        Eq(Out("资源.7z"), items[0].FilePath, "应先改名");
-        True(items[0].Result.IsSuccess, items[0].Result.Text);
-        True(File.Exists(Out("k.txt")), "应解压");
-    }
-
-    public async Task T_KeywordRename_Conflict()
-    {
-        WriteFile("a.7z", "occupied");
-        var other = WriteFile("a.7z删除", "x");
-        var env = MakeEnv(s =>
-        {
-            s.Mode = ArchiveMode.Test; s.RenameRulesEnabled = true;
-            s.RenameRules = new() { new RenameRule { Find = "删除", Replace = "" } };
-        });
-        var (_, items) = await Run(env, other);
-        var conflict = items.Single(i => i.FilePath == other);
-        Eq(ResultKind.Skip, conflict.Result.Kind);
-        True(conflict.Result.Text.Contains("已存在"), conflict.Result.Text);
-    }
-
-    public async Task T_KeywordRename_Regex()
-    {
-        var src = WriteFile("src/r.txt", "r");
-        var archive = await MakeArchive(Out("x.7z"), new[] { src });
-        var disguised = Out("x.7删z");
-        File.Move(archive, disguised);
-        var env = MakeEnv(s =>
-        {
-            s.Mode = ArchiveMode.Test; s.RenameRulesEnabled = true;
-            s.RenameRules = new() { new RenameRule { Find = @"\.7删z$", Replace = ".7z", IsRegex = true } };
-        });
-        var (_, items) = await Run(env, disguised);
-        Eq(Out("x.7z"), items[0].FilePath);
-    }
-
-    public async Task T_ExtensionFix()
+    public async Task T_DisguisedExtension_ExtractsWithoutRename()
     {
         var src = WriteFile("src/e.txt", "e");
         var archive = await MakeArchive(Out("p.7z"), new[] { src });
         File.Move(archive, Out("伪装.dll"));
         var zip = await MakeArchive(Out("z.zip"), new[] { src }, type: "zip");
-        File.Move(zip, Out("图片.webp"));
-        File.Copy(zip.Replace("z.zip", "图片.webp"), Out("文档.docx"));
+        File.Copy(zip, Out("文档.docx"));
+        File.Move(zip, Out("资源.zip删除"));
         File.WriteAllBytes(Out("真的.dll"), new byte[] { (byte)'M', (byte)'Z', 0, 0, 1, 2, 3 });
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Test; s.FixExtension = true; });
-        await Run(env, _work);
-        True(File.Exists(Out("伪装.7z")), "7z 数据的 dll 应改为 .7z");
-        True(File.Exists(Out("图片.7z")), "zip 数据的 webp 应统一改为 .7z");
-        True(File.Exists(Out("文档.docx")), "Office 文档不应改名");
-        True(File.Exists(Out("真的.dll")), "真正的 dll 不应改名");
+        Directory.Delete(Out("src"), true);
+        var env = MakeEnv();
+        var (_, items) = await Run(env, _work);
+        True(File.Exists(Out("伪装/e.txt")), "7z 数据的 dll 应直接解压");
+        True(File.Exists(Out("资源/e.txt")), "扩展名被改过的 zip 应直接解压");
+        True(File.Exists(Out("文档.docx")), "Office 文档不应处理");
+        True(File.Exists(Out("真的.dll")), "真正的 dll 不应处理");
+        Eq(2, items.Count, string.Join(",", items.Select(i => Path.GetFileName(i.FilePath))));
+        True(!File.Exists(Out("伪装.7z")) && !File.Exists(Out("资源.zip")), "不应改用户的文件名");
     }
 
-    public async Task T_ExtensionFix_SkipsPrefixedDisguise()
+    public async Task T_PrefixedDisguise_IsNotProcessed()
     {
-        // 前面拼接了视频数据的伪装文件：文件开头不是压缩数据，不改名
+        // 前面拼接了视频数据的伪装文件：文件开头不是压缩数据，不处理
         var src = WriteFile("src/v.txt", "v");
         var archive = await MakeArchive(Out("v.7z"), new[] { src });
         var video = new byte[5000];
         new Random(3).NextBytes(video);
         File.WriteAllBytes(Out("视频.mp4"), video.Concat(File.ReadAllBytes(archive)).ToArray());
         File.Delete(archive);
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Test; s.FixExtension = true; s.TryUnknownFiletype = false; });
-        await Run(env, Out("视频.mp4"));
-        True(File.Exists(Out("视频.mp4")), "不应改名");
+        var env = MakeEnv();
+        var (summary, _) = await Run(env, Out("视频.mp4"));
+        Eq(0, summary.Total);
+        True(File.Exists(Out("视频.mp4")), "不应改动");
     }
 
     // ---------- 队列、终止、存储 ----------
 
     public async Task T_QueueWhileRunning()
     {
-        var env = MakeEnv(s => s.Mode = ArchiveMode.Test);
+        var env = MakeEnv(s => s.RunMode = ArchiveMode.Test);
         var a = CopyAsset("测试模式 将密码写入文件名（无密码）.zip", "a");
         var b = CopyAsset("解压删除原文件测试.zip", "b");
         var items = new List<ArchiveItem>();
@@ -665,17 +533,34 @@ public sealed class Tests
         File.WriteAllBytes(big, bytes);
         var archive = await MakeArchive(Out("huge.7z"), new[] { big }, level: 0);
         File.Delete(big);
-        var env = MakeEnv(s => s.Mode = ArchiveMode.Extract);
+        var env = MakeEnv(s => s.RunMode = ArchiveMode.Extract);
         var done = new TaskCompletionSource<RunSummary>();
         var items = new List<ArchiveItem>();
         env.Engine.ItemFinished += (i, _) => items.Add(i);
         env.Engine.RunFinished += s => done.TrySetResult(s);
-        env.Engine.StepChanged += step => { if (step.StartsWith("解压中")) env.Engine.StopNow(); };
+        env.Engine.StepChanged += step => { if (step == "解压") env.Engine.StopNow(); };
         env.Engine.Enqueue(new[] { archive });
         var summary = await done.Task.WaitAsync(TimeSpan.FromMinutes(1));
         True(summary.Stopped, "应标记为已终止");
         Eq(ResultKind.UserStopped, items[0].Result.Kind);
         True(!Directory.EnumerateDirectories(_work).Any(d => Path.GetFileName(d).StartsWith(Constants.TempFolderPrefix)), "终止后临时文件夹应删除");
+        True(summary.Remaining.Contains(archive), "被打断的文件应能继续");
+        True(File.Exists(archive), "停止时压缩包保持不动");
+    }
+
+    public async Task T_StopAfterCurrent_KeepsRemaining()
+    {
+        var env = MakeEnv(s => s.RunMode = ArchiveMode.Test);
+        var a = CopyAsset("测试模式 将密码写入文件名（无密码）.zip", "a");
+        var b = CopyAsset("解压删除原文件测试.zip", "b");
+        var done = new TaskCompletionSource<RunSummary>();
+        env.Engine.ItemStarted += (i, _, _) => { if (i == 1) env.Engine.StopAfterCurrent(); };
+        env.Engine.RunFinished += s => done.TrySetResult(s);
+        env.Engine.Enqueue(new[] { a, b });
+        var summary = await done.Task.WaitAsync(TimeSpan.FromMinutes(1));
+        True(summary.Stopped, "应标记为已停止");
+        Eq(1, summary.Success, "当前文件应处理完");
+        Eq(b, string.Join("|", summary.Remaining), "剩下的文件");
     }
 
     public void T_PasswordStore_OrderAndPersist()
@@ -707,18 +592,30 @@ public sealed class Tests
     {
         var path = Out("s.json");
         var store = new SettingsStore(path);
-        store.Update(s => { s.ExtractMode = ExtractMode.Direct; s.RenameRules.Add(new RenameRule { Find = "删除" }); });
+        store.Update(s => { s.Layout = ExtractLayoutMode.Flatten; s.FilterRules.Add("广告.*"); });
         var again = new SettingsStore(path).Snapshot();
-        Eq(ExtractMode.Direct, again.ExtractMode);
-        Eq("删除", again.RenameRules[0].Find);
-        True(File.ReadAllText(path).Contains("\"Direct\""), "枚举应以文本保存，便于人工查看");
+        Eq(ExtractLayoutMode.Flatten, again.Layout);
+        Eq("*.txt|*.html|广告.*", string.Join("|", again.FilterRules), "排除规则预填 *.txt、*.html");
+        True(!again.FilterEnabled, "排除规则默认关闭");
+        True(File.ReadAllText(path).Contains("\"Flatten\""), "枚举应以文本保存，便于人工查看");
+    }
+
+    public void T_SettingsOldFileDefaults()
+    {
+        // 旧设置文件默认存的是只找密码、不递归，新版不应沿用
+        var path = WriteFile("old.json", "{\"Mode\":\"Test\",\"RecursiveExtract\":false,\"ExtractMode\":\"Direct\",\"TopMost\":true}");
+        var s = new SettingsStore(path).Snapshot();
+        Eq(ArchiveMode.Extract, s.RunMode);
+        True(s.ExtractNested, "递归解压默认开启");
+        Eq(ExtractLayoutMode.Tidy, s.Layout);
+        True(s.TopMost, "仍然有效的设置应保留");
     }
 
     public async Task T_Watcher()
     {
         var watchDir = Out("watch");
         Directory.CreateDirectory(watchDir);
-        var env = MakeEnv(s => { s.Mode = ArchiveMode.Extract; s.ExtractMode = ExtractMode.SameFolder; });
+        var env = MakeEnv(s => { s.RunMode = ArchiveMode.Extract; });
         using var watcher = new FolderWatcher(env.Engine) { Interval = TimeSpan.FromMilliseconds(200), StableChecks = 1 };
         watcher.Apply(new AppSettings { WatchEnabled = true, WatchFolders = new() { watchDir } });
         var done = new TaskCompletionSource<RunSummary>();
@@ -726,7 +623,7 @@ public sealed class Tests
         File.Copy(Path.Combine(Assets, "解压删除原文件测试.zip"), Path.Combine(watchDir, "w.zip"));
         var summary = await done.Task.WaitAsync(TimeSpan.FromSeconds(30));
         Eq(1, summary.Success);
-        True(File.Exists(Path.Combine(watchDir, "w", "解压删除原文件测试", "新建文本文档.txt")), "应自动解压");
+        True(File.Exists(Path.Combine(watchDir, "w", "新建文本文档.txt")), "应自动解压");
         // 解压产生的新文件不应再次触发处理
         await Task.Delay(1500);
         Eq(1, env.History.Query().Count, "不应重复处理");

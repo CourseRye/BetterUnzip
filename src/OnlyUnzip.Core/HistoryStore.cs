@@ -14,6 +14,7 @@ public sealed class HistoryRecord
     public string? ExtractPath { get; set; }
     public string Mode { get; set; } = string.Empty;
     public string? Detail { get; set; }
+    public bool SourceRecycled { get; set; }
 
     public static HistoryRecord From(ArchiveItem item, ArchiveMode mode) => new()
     {
@@ -24,6 +25,7 @@ public sealed class HistoryRecord
         Password = item.Result.PasswordText,
         ExtractPath = item.ExtractPath,
         Mode = mode == ArchiveMode.Extract ? "解压" : "测试",
+        SourceRecycled = item.SourceRecycled,
         Detail = item.Notes.Count > 0 || item.Result.Detail is not null
             ? string.Join("；", item.Notes.Append(item.Result.Detail ?? string.Empty).Where(s => s.Length > 0))
             : null,

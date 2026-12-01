@@ -25,11 +25,9 @@ public sealed class ArchiveProcessor
     /// <summary>并行试密码的进程数。</summary>
     public static int Parallelism { get; set; } = Math.Clamp(Environment.ProcessorCount, 2, 8);
 
-    public string ResolveCodePage(string file)
+    /// <summary>zip 文件名编码总是自动识别；识别不出时交给 7-Zip 按系统默认处理。</summary>
+    public static string ResolveCodePage(string file)
     {
-        var setting = _s.ZipCodePage?.Trim() ?? "auto";
-        if (setting.Equals("system", StringComparison.OrdinalIgnoreCase) || setting.Length == 0) return string.Empty;
-        if (!setting.Equals("auto", StringComparison.OrdinalIgnoreCase)) return setting;
         var looksZip = file.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
                        ArchiveSignature.Detect(file) == ArchiveSignature.Format.Zip;
         return looksZip ? ZipEncodingDetector.Detect(file) ?? string.Empty : string.Empty;
@@ -45,11 +43,11 @@ public sealed class ArchiveProcessor
     public async Task<ArchiveResult> FindPasswordAsync(string file, IReadOnlyList<string> candidates, string codePage,
         CancellationToken ct)
     {
-        _sink.Step("检查压缩文件...");
+        _sink.Step("检查压缩包");
         var list = await _client.ListAsync(file, Constants.FakePassword, codePage, ct).ConfigureAwait(false);
         if (list.Result.Kind == ResultKind.WrongPassword)
         {
-            _sink.Step("文件名已加密，测试密码中...");
+            _sink.Step("找密码");
             return await SearchAsync(candidates,
                 (pw, token) => _client.TestByListAsync(file, pw, codePage, token), ct).ConfigureAwait(false);
         }
@@ -59,7 +57,7 @@ public sealed class ArchiveProcessor
         if (encrypted.Count == 0) return ArchiveResult.Success(Constants.FakePassword);
 
         var target = encrypted.OrderBy(e => e.Size ?? long.MaxValue).First();
-        _sink.Step("测试密码中...");
+        _sink.Step("找密码");
         return await SearchAsync(candidates,
             (pw, token) => _client.TestAsync(file, pw, target.Path, codePage, token), ct).ConfigureAwait(false);
     }
@@ -119,11 +117,6 @@ public sealed class ArchiveProcessor
         }
     }
 
-    public string GetTargetDir(string file) =>
-        _s.OutputFolderEnabled && !string.IsNullOrWhiteSpace(_s.OutputFolder)
-            ? _s.OutputFolder
-            : Path.GetDirectoryName(file)!;
-
     /// <summary>测试或解压一个文件。解压时先放入唯一的临时文件夹，成功后再按模式移出。</summary>
     public async Task<(ArchiveResult Result, string? MainPath, List<string> AllPaths)> ProcessAsync(
         ArchiveItem item, IReadOnlyList<string> candidates, CancellationToken ct)
@@ -134,17 +127,16 @@ public sealed class ArchiveProcessor
 
         var codePage = ResolveCodePage(file);
         var found = await FindPasswordAsync(file, candidates, codePage, ct).ConfigureAwait(false);
-        if (!found.IsSuccess || _s.Mode == ArchiveMode.Test) return (found, null, none);
+        if (!found.IsSuccess || _s.RunMode == ArchiveMode.Test) return (found, null, none);
 
         var password = found.Password ?? Constants.FakePassword;
-        var targetDir = GetTargetDir(file);
-        Directory.CreateDirectory(targetDir);
+        var targetDir = Path.GetDirectoryName(file)!;
         var temp = Path.Combine(targetDir, Constants.TempFolderPrefix + Guid.NewGuid().ToString("N")[..8]);
 
-        _sink.Step("解压中...");
+        _sink.Step("解压");
         _sink.ExtractProgress(0);
         var rules = _s.FilterEnabled ? _s.FilterRules : new List<string>();
-        var extract = await _client.ExtractAsync(file, password, temp, _s.CoverMode, rules, codePage,
+        var extract = await _client.ExtractAsync(file, password, temp, rules, codePage,
             _sink.ExtractProgress, ct).ConfigureAwait(false);
         if (!extract.IsSuccess)
         {
@@ -155,29 +147,17 @@ public sealed class ArchiveProcessor
         try
         {
             if (!Directory.Exists(temp)) Directory.CreateDirectory(temp);
-            _sink.Step("解压完成，移出临时文件夹中...");
+            _sink.Step("整理文件");
             var title = ArchiveNaming.GetTitle(Path.GetFileName(file));
-            var (main, all) = ExtractLayout.Place(temp, targetDir, title, _s.ExtractMode);
-            if (_s.BreakFolderEnabled)
-            {
-                _sink.Step("解散文件夹中...");
-                for (var i = 0; i < all.Count; i++)
-                {
-                    // 只处理本次新建或移出的文件夹，绝不处理用户原有的目标文件夹
-                    if (!Directory.Exists(all[i]) || FileOps.PathEquals(all[i], targetDir)) continue;
-                    var broken = ExtractLayout.BreakFolder(all[i], _s.BreakFolderMode);
-                    if (FileOps.PathEquals(main, all[i])) main = broken;
-                    all[i] = broken;
-                }
-            }
+            var main = ExtractLayout.Place(temp, targetDir, title, _s.Layout);
             TryDelete(temp);
             _sink.ExtractProgress(100);
-            return (ArchiveResult.Success(password), main, all);
+            return (ArchiveResult.Success(password), main, new List<string> { main });
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // 移动失败时保留临时文件夹，避免丢失已解压的内容
-            return (ArchiveResult.Fail(ResultKind.UnknownError, $"移动解压结果失败：{e.Message}，内容保留在 {temp}"), null, none);
+            return (ArchiveResult.Fail(ResultKind.UnknownError, $"整理文件失败：{e.Message}，已解压的内容保留在 {temp}"), null, none);
         }
     }
 

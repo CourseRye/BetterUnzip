@@ -43,9 +43,9 @@ jobs:
           $work = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/e2e"
           Copy-Item "test-assets/解压密码123 从文件名中读取密码.7z" "$work/a.7z"
           Copy-Item "test-assets/测试模式 将密码写入文件名（无密码）.zip" "$work/b.zip"
-          # 一个损坏的压缩包，用来检查失败统计和“重试失败”按钮
+          # 一个损坏的压缩包，用来检查失败统计
           [IO.File]::WriteAllBytes("$work/bad.7z", [byte[]](0x37,0x7A,0xBC,0xAF,0x27,0x1C,0,4,1,2,3,4,5,6,7,8,9))
-          # 预置设置：开启从文件名读取密码无法用于 a.7z，因此直接放入密码本
+          # a.7z 的密码直接放入密码本
           New-Item -ItemType Directory -Force -Path "$app/data" | Out-Null
           '[{"Password":"123","UseCount":0}]' | Set-Content -Encoding utf8 "$app/data/passwords.json"
 
@@ -153,6 +153,6 @@ jobs:
           body: |
             下载 BetterUnzip-win-x64.zip，解压后直接运行 BetterUnzip.exe，不需要安装，已自带 7-Zip 和运行库。
 
-            1. 从旧版升级：把新版解压到旧版的程序目录中，首次启动会自动导入设置、密码本和历史记录。
-            2. 程序数据保存在程序目录的 data 文件夹中。
+            1. 程序数据保存在程序目录的 data 文件夹中。
+            2. 旧版的密码本（password.pkl）可以在密码页点“导入”。
             3. 功能说明见仓库首页的 README。

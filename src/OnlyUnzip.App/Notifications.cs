@@ -4,7 +4,7 @@ using OnlyUnzip.Core;
 
 namespace OnlyUnzip.App;
 
-/// <summary>系统通知：窗口不在前台时，一轮处理完成后提醒一次。</summary>
+/// <summary>系统通知：窗口不在前台、而且这一轮比较久时，处理完成后提醒一次。不需要设置。</summary>
 public static class Notifications
 {
     private static bool _registered;
@@ -35,11 +35,10 @@ public static class Notifications
     public static void NotifyIfInBackground(MainWindow window, RunSummary summary)
     {
         if (!_registered || summary.Total == 0 || window.IsForeground) return;
-        if (!Services.Settings.Snapshot().NotifyWhenDone) return;
-        var title = summary.Stopped ? "已停止" : summary.Fail > 0 ? $"处理完成，{summary.Fail} 个失败" : "处理完成";
-        var body = $"成功 {summary.Success} 个" +
-                   (summary.Fail > 0 ? $"，失败 {summary.Fail} 个" : string.Empty) +
-                   (summary.Skip > 0 ? $"，跳过 {summary.Skip} 个" : string.Empty);
+        // 几秒就完成的，人还没离开，不必通知
+        if (summary.Elapsed < TimeSpan.FromSeconds(10)) return;
+        var title = summary.Stopped ? "已停止" : summary.Fail > 0 ? $"解压完成，{summary.Fail} 个失败" : "解压完成";
+        var body = Summary.Text(summary);
         try
         {
             var notification = new AppNotificationBuilder().AddText(title).AddText(body).BuildNotification();
