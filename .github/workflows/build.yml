@@ -125,6 +125,7 @@ jobs:
           $root = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/upd"
           $old = "$root/app"
           Copy-Item -Recurse $src $old
+          $old = (Resolve-Path $old).Path
           New-Item -ItemType Directory -Force -Path "$old/data" | Out-Null
           '{"TopMost":true}' | Set-Content -Encoding utf8 "$old/data/settings.json"
           '[{"Password":"keep-me","UseCount":3}]' | Set-Content -Encoding utf8 "$old/data/passwords.json"
@@ -177,10 +178,15 @@ jobs:
           $sw.Restart()
           $new = $null
           while ($null -eq $new -and $sw.ElapsedMilliseconds -lt 30000) {
-            $new = Get-Process BetterUnzip -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$old*" } | Select-Object -First 1
+            $new = Get-Process BetterUnzip -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($old, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
             Start-Sleep -Milliseconds 200
           }
-          if ($null -eq $new) { throw "更新后没有重新启动" }
+          if ($null -eq $new) {
+            Get-Process BetterUnzip -ErrorAction SilentlyContinue | Format-Table Id, Path
+            "标记文件存在：$(Test-Path "$old/update-marker.txt")"
+            if (Test-Path "$old/data/error.log") { Get-Content "$old/data/error.log" }
+            throw "更新后没有重新启动"
+          }
           "新进程已启动：$($new.Id)"
           Start-Sleep -Seconds 6
           $new.Refresh()
