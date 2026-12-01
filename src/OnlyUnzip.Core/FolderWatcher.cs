@@ -40,7 +40,7 @@ public sealed class FolderWatcher : IDisposable
             {
                 var w = new FileSystemWatcher(folder)
                 {
-                    IncludeSubdirectories = s.WatchIncludeSubfolders,
+                    IncludeSubdirectories = true, // 各级子文件夹都监视；解压出来的文件会被忽略，不会重复处理
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite,
                     InternalBufferSize = 64 * 1024,
                 };

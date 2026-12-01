@@ -11,18 +11,12 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="16,0,0,0" Margin="0,0,190,0">
+        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="16,0,0,0" Margin="0,0,140,0">
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="10">
                 <Image Source="ms-appx:///Assets/app.ico" Width="16" Height="16" />
                 <TextBlock x:Name="TitleText" Text="BetterUnzip" Style="{StaticResource CaptionTextBlockStyle}" />
             </StackPanel>
         </Grid>
-        <!-- 置顶按钮放在标题栏，不参与拖动窗口 -->
-        <ToggleButton x:Name="PinButton" Grid.Row="0" HorizontalAlignment="Right" Margin="0,4,144,4"
-                      Padding="8,4" Background="Transparent" BorderThickness="0"
-                      Click="PinButton_Click" ToolTipService.ToolTip="窗口置顶">
-            <FontIcon Glyph="&#xE718;" FontSize="14" />
-        </ToggleButton>
         <!-- 处理进度：任何页面都能看到，点一下回到首页 -->
         <ProgressBar x:Name="GlobalProgress" Grid.Row="0" VerticalAlignment="Bottom" IsIndeterminate="True"
                      Visibility="Collapsed" Tapped="GlobalProgress_Tapped" />

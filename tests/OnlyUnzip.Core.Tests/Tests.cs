@@ -702,12 +702,12 @@ public sealed class Tests
     public void T_SettingsOldFileDefaults()
     {
         // 旧设置文件默认存的是只找密码、不递归，新版不应沿用
-        var path = WriteFile("old.json", "{\"Mode\":\"Test\",\"RecursiveExtract\":false,\"ExtractMode\":\"Direct\",\"TopMost\":true}");
+        var path = WriteFile("old.json", "{\"Mode\":\"Test\",\"RecursiveExtract\":false,\"ExtractMode\":\"Direct\",\"TopMost\":true,\"WatchIncludeSubfolders\":false,\"WatchFolders\":[\"D:\\\\dl\"]}");
         var s = new SettingsStore(path).Snapshot();
         Eq(ArchiveMode.Extract, s.RunMode);
         True(s.ExtractNested, "递归解压默认开启");
         Eq(ExtractLayoutMode.Tidy, s.Layout);
-        True(s.TopMost, "仍然有效的设置应保留");
+        Eq("D:\\dl", string.Join("|", s.WatchFolders), "仍然有效的设置应保留，已删除的设置项不影响读取");
     }
 
     public async Task T_Watcher()
@@ -726,6 +726,25 @@ public sealed class Tests
         // 解压产生的新文件不应再次触发处理
         await Task.Delay(1500);
         Eq(1, env.History.Query().Count, "不应重复处理");
+    }
+
+    /// <summary>监视文件夹总是包含各级子文件夹。</summary>
+    public async Task T_Watcher_Subfolders()
+    {
+        var watchDir = Out("watch");
+        var deep = Path.Combine(watchDir, "二级", "三级");
+        Directory.CreateDirectory(deep);
+        var env = MakeEnv(s => { s.RunMode = ArchiveMode.Extract; });
+        using var watcher = new FolderWatcher(env.Engine) { Interval = TimeSpan.FromMilliseconds(200), StableChecks = 1 };
+        watcher.Apply(new AppSettings { WatchEnabled = true, WatchFolders = new() { watchDir } });
+        var done = new TaskCompletionSource<RunSummary>();
+        env.Engine.RunFinished += s => done.TrySetResult(s);
+        File.Copy(Path.Combine(Assets, "解压删除原文件测试.zip"), Path.Combine(deep, "w.zip"));
+        var summary = await done.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Eq(1, summary.Success);
+        True(File.Exists(Path.Combine(deep, "w", "新建文本文档.txt")), "三级子文件夹里的压缩包应自动解压");
+        await Task.Delay(1500);
+        Eq(1, env.History.Query().Count, "解压出的文件不应再次处理");
     }
 
     public async Task T_SingleInstance_Forwards()

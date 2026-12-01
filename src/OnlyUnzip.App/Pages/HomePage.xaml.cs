@@ -77,7 +77,7 @@ public sealed partial class HomePage : Page
 
     private async void PickFiles_Click(object sender, RoutedEventArgs e)
     {
-        var files = await Pickers.PickFilesAsync();
+        var files = await Pickers.PickFilesAsync("选择要解压的文件");
         if (files.Count > 0) Services.Engine.Enqueue(files, TaskSource.User, ArchiveMode.Extract);
     }
 

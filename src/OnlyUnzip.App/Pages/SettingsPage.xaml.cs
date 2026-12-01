@@ -99,11 +99,22 @@ public sealed partial class SettingsPage : Page
             }
         }
 
+        // 选择框里可以按住 Ctrl 一次选多个文件夹
         async Task<bool> AddFolderAsync()
         {
-            var folder = await Pickers.PickFolderAsync();
-            if (folder is null) return false;
-            if (!folders.Contains(folder, StringComparer.OrdinalIgnoreCase)) folders.Add(folder);
+            IReadOnlyList<string> picked;
+            try
+            {
+                picked = await Pickers.PickFoldersAsync("选择要监视的文件夹（可按住 Ctrl 多选）");
+            }
+            catch (Exception ex)
+            {
+                Services.Report(ex, "无法打开文件夹选择框，已记录到日志");
+                return false;
+            }
+            if (picked.Count == 0) return false;
+            foreach (var folder in picked)
+                if (!folders.Contains(folder, StringComparer.OrdinalIgnoreCase)) folders.Add(folder);
             Save(s => s.WatchFolders = folders.ToList());
             Render();
             return true;
@@ -126,14 +137,9 @@ public sealed partial class SettingsPage : Page
         add.Click += async (_, _) => { if (await AddFolderAsync()) Apply(); };
         details.Children.Add(list);
         details.Children.Add(add);
-        details.Children.Add(Toggle("包含子文件夹", null, _s.WatchIncludeSubfolders, v =>
-        {
-            Save(s => s.WatchIncludeSubfolders = v);
-            Apply();
-        }));
 
         var panel = new StackPanel { Spacing = 8 };
-        panel.Children.Add(Labeled("监视文件夹", "新文件下载或复制完成后自动解压，例如监视“下载”文件夹", toggle));
+        panel.Children.Add(Labeled("监视文件夹", "新文件下载或复制完成后自动解压，里面各级子文件夹也会监视，例如监视“下载”文件夹", toggle));
         panel.Children.Add(details);
         return panel;
     }

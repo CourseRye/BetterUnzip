@@ -20,7 +20,6 @@ public sealed class AppSettings
     /// 不沿用旧名 Mode：旧版设置文件里默认存的是 Test，沿用会让新版悄悄只找密码。
     /// </summary>
     public ArchiveMode RunMode { get; set; } = ArchiveMode.Extract;
-    public bool TopMost { get; set; }
 
     public ExtractLayoutMode Layout { get; set; } = ExtractLayoutMode.Tidy;
     /// <summary>解压出的压缩包继续解压。换了新名字，让旧设置文件里默认关闭的值不再生效，默认开启。</summary>
@@ -31,7 +30,6 @@ public sealed class AppSettings
     // 监视文件夹
     public bool WatchEnabled { get; set; }
     public List<string> WatchFolders { get; set; } = new();
-    public bool WatchIncludeSubfolders { get; set; }
 
     // 窗口
     public int WindowWidth { get; set; } = 520;

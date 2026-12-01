@@ -32,8 +32,6 @@ public sealed partial class MainWindow : Window
 
         var s = Services.Settings.Snapshot();
         AppWindow.Resize(new SizeInt32(Math.Max(420, s.WindowWidth), Math.Max(480, s.WindowHeight)));
-        ApplySettings(s);
-        Services.Settings.Changed += () => DispatcherQueue.TryEnqueue(() => ApplySettings(Services.Settings.Snapshot()));
         AppWindow.Closing += (_, _) => SaveWindowSize();
 
         ContentFrame.Navigate(typeof(HomePage));
@@ -107,19 +105,6 @@ public sealed partial class MainWindow : Window
     }
 
     private void UpdateBar_CloseButtonClick(InfoBar sender, object args) => _updateDismissed = true;
-
-    private void ApplySettings(AppSettings s)
-    {
-        if (AppWindow.Presenter is OverlappedPresenter p) p.IsAlwaysOnTop = s.TopMost;
-        PinButton.IsChecked = s.TopMost;
-        ToolTipService.SetToolTip(PinButton, s.TopMost ? "取消置顶" : "窗口置顶");
-    }
-
-    private void PinButton_Click(object sender, RoutedEventArgs e)
-    {
-        var on = PinButton.IsChecked == true;
-        Services.Settings.Update(s => s.TopMost = on);
-    }
 
     private void GlobalProgress_Tapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e) => NavigateHome();
 

@@ -71,29 +71,65 @@ public sealed partial class PasswordPage : Page
 
     private async void Import_Click(object sender, RoutedEventArgs e)
     {
-        var files = await Pickers.PickFilesAsync(".txt", ".pkl", ".ini", ".json");
+        var files = await Pickers.PickFilesAsync("导入密码", ".txt", ".pkl", ".ini", ".json");
         if (files.Count == 0) return;
         var before = Services.Passwords.Count;
+        var failed = new List<string>();
         foreach (var f in files)
         {
-            // 旧版密码本和本程序的备份：连同使用次数一起导入
-            if (LegacyPickleReader.TryReadPasswords(f, out var legacy))
-                Services.Passwords.Import(legacy);
-            else if (f.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && JsonFile.Read<List<PasswordEntry>>(f) is { } json)
-                Services.Passwords.Import(json);
-            else
-                Services.Passwords.Add(PasswordImport.ReadFromFiles(new[] { f }));
+            try
+            {
+                // 旧版密码本和本程序的备份：连同使用次数一起导入
+                if (LegacyPickleReader.TryReadPasswords(f, out var legacy))
+                    Services.Passwords.Import(legacy);
+                else if (f.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && TryReadEntries(f) is { } json)
+                    Services.Passwords.Import(json);
+                else
+                    Services.Passwords.Add(PasswordImport.ReadFromFiles(new[] { f }));
+            }
+            catch (Exception ex)
+            {
+                Services.Log(ex);
+                failed.Add(Path.GetFileName(f));
+            }
         }
         var added = Services.Passwords.Count - before;
-        ShowInfo(added > 0 ? $"已导入，新增 {added} 个密码" : "这些密码都已经在密码本里了");
+        var message = added > 0 ? $"已导入，新增 {added} 个密码" : "这些密码都已经在密码本里了";
+        if (failed.Count > 0)
+            ShowInfo((added > 0 ? message + "。" : "") + "无法读取：" + string.Join("、", failed), severity: InfoBarSeverity.Warning);
+        else
+            ShowInfo(message);
+    }
+
+    /// <summary>本程序导出的 json 密码本；格式不对时返回 null，按普通文本导入。</summary>
+    private static List<PasswordEntry>? TryReadEntries(string file)
+    {
+        try
+        {
+            // 不用 JsonFile.Read：它遇到格式不对的文件会在旁边留一份副本，这里只是试读用户选的文件
+            using var stream = File.OpenRead(file);
+            return System.Text.Json.JsonSerializer.Deserialize<List<PasswordEntry>>(stream, JsonFile.Options);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
+        }
     }
 
     private async void Export_Click(object sender, RoutedEventArgs e)
     {
-        var path = await Pickers.PickSaveTextAsync("BetterUnzip 密码本");
+        var path = await Pickers.PickSaveTextAsync("导出密码", "BetterUnzip 密码本");
         if (path is null) return;
-        await File.WriteAllTextAsync(path, Services.Passwords.ExportText());
-        ShowInfo("已导出到 " + path);
+        try
+        {
+            await File.WriteAllTextAsync(path, Services.Passwords.ExportText());
+            ShowInfo("已导出到 " + path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Services.Log(ex);
+            ShowInfo("无法写入这个位置，换一个文件夹试试", severity: InfoBarSeverity.Warning);
+        }
     }
 
     private void Delete_Click(object sender, RoutedEventArgs e) => DeleteSelected();
@@ -114,10 +150,11 @@ public sealed partial class PasswordPage : Page
         ShowInfo($"已删除 {selected.Count} 个密码", undo);
     }
 
-    private void ShowInfo(string message, ButtonBase? action = null)
+    private void ShowInfo(string message, ButtonBase? action = null,
+        InfoBarSeverity severity = InfoBarSeverity.Informational)
     {
         PageInfo.Message = message;
-        PageInfo.Severity = InfoBarSeverity.Informational;
+        PageInfo.Severity = severity;
         PageInfo.ActionButton = action;
         PageInfo.IsOpen = true;
     }
