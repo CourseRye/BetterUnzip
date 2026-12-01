@@ -22,7 +22,10 @@ public sealed class ArchiveProcessor
         _sink = sink;
     }
 
-    /// <summary>并行试密码的进程数。</summary>
+    /// <summary>是否优先在进程内调用 7z.dll 试密码。测试时可关闭，用来对比两条路径。</summary>
+    public static bool UseNativeLibrary { get; set; } = true;
+
+    /// <summary>并行试密码的任务数。</summary>
     public static int Parallelism { get; set; } = Math.Clamp(Environment.ProcessorCount, 2, 8);
 
     /// <summary>zip 文件名编码总是自动识别；识别不出时交给 7-Zip 按系统默认处理。</summary>
@@ -40,9 +43,18 @@ public sealed class ArchiveProcessor
     ///    旧版测试的是“最小的文件”，遇到加密与不加密混合的 zip 时，最小文件可能没加密，会误报为无密码。
     /// 3. 多个密码同时用多个 7-Zip 进程并行测试，结果仍按密码优先级取第一个正确的。
     /// </summary>
+    /// <param name="singleFile">分卷压缩包需要 7-Zip 自己找齐各卷，只有单个文件时才在进程内处理</param>
     public async Task<ArchiveResult> FindPasswordAsync(string file, IReadOnlyList<string> candidates, string codePage,
-        CancellationToken ct)
+        CancellationToken ct, bool singleFile = true)
     {
+        // 优先在进程内用 7z.dll 试密码，快得多；不适合的文件返回 null，继续走下面的 7z.exe 流程
+        if (UseNativeLibrary && singleFile)
+        {
+            var native = await SevenZipNative.FindPasswordAsync(_client.ExePath, file, candidates, SearchAsync, _sink, ct)
+                .ConfigureAwait(false);
+            if (native is not null) return native;
+        }
+
         _sink.Step("检查压缩包");
         var list = await _client.ListAsync(file, Constants.FakePassword, codePage, ct).ConfigureAwait(false);
         if (list.Result.Kind == ResultKind.WrongPassword)
@@ -126,7 +138,7 @@ public sealed class ArchiveProcessor
         if (!File.Exists(file)) return (ArchiveResult.Skip("文件不存在"), null, none);
 
         var codePage = ResolveCodePage(file);
-        var found = await FindPasswordAsync(file, candidates, codePage, ct).ConfigureAwait(false);
+        var found = await FindPasswordAsync(file, candidates, codePage, ct, item.Members.Count == 1).ConfigureAwait(false);
         if (!found.IsSuccess || _s.RunMode == ArchiveMode.Test) return (found, null, none);
 
         var password = found.Password ?? Constants.FakePassword;

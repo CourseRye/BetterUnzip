@@ -58,9 +58,10 @@ public sealed class Tests
 
     /// <summary>用 7-Zip 生成测试压缩包。</summary>
     private async Task<string> MakeArchive(string archive, IEnumerable<string> inputs, string? password = null,
-        bool encryptHeaders = false, string? volumeSize = null, string? type = null, int? level = null)
+        bool encryptHeaders = false, string? volumeSize = null, string? type = null, int? level = null, params string[] extra)
     {
         var args = new List<string> { "a", "-y" };
+        args.AddRange(extra);
         if (level is not null) args.Add("-mx" + level);
         if (type is not null) args.Add("-t" + type);
         if (encryptHeaders) args.Add("-mhe=on");
@@ -310,6 +311,104 @@ public sealed class Tests
         var (_, items) = await Run(env, archive);
         True(items[0].Result.IsSuccess, items[0].Result.Text + items[0].Result.Detail);
         True(File.Exists(Out("100%PATH% & ^ (1)/x.txt")), "同名文件夹应保留原名");
+    }
+
+    // ---------- 进程内试密码（7z.dll） ----------
+
+    /// <summary>生成几种常见的加密压缩包，正确密码排在候选的最后。</summary>
+    private async Task<List<(string Name, string Path, string? Password)>> MakeEncryptedSet()
+    {
+        var small = WriteFile("src/small.txt", "small");
+        var big = WriteFile("src/big.txt", new string('b', 200_000));
+        var set = new List<(string, string, string?)>
+        {
+            ("7z 文件名加密", await MakeArchive(Out("he.7z"), new[] { small, big }, "pw 7z", encryptHeaders: true), "pw 7z"),
+            ("7z 文件名不加密", await MakeArchive(Out("plain.7z"), new[] { small, big }, "pw7"), "pw7"),
+            ("zip ZipCrypto", await MakeArchive(Out("zc.zip"), new[] { small, big }, "zcPW", type: "zip"), "zcPW"),
+            ("zip AES-256", await MakeArchive(Out("aes.zip"), new[] { small, big }, "aesPW", type: "zip", extra: new[] { "-mem=AES256" }), "aesPW"),
+            ("zip 无密码", await MakeArchive(Out("none.zip"), new[] { small }, type: "zip"), null),
+        };
+        var mixed = Out("mixed.zip");
+        await MakeArchive(mixed, new[] { small }, type: "zip");
+        await MakeArchive(mixed, new[] { big }, password: "mixPW", type: "zip");
+        set.Add(("zip 部分加密", mixed, "mixPW"));
+        return set;
+    }
+
+    private async Task<ArchiveResult> Find(string file, IReadOnlyList<string> candidates, bool native)
+    {
+        var old = ArchiveProcessor.UseNativeLibrary;
+        ArchiveProcessor.UseNativeLibrary = native;
+        try
+        {
+            var p = new ArchiveProcessor(_client, new AppSettings(), new Sink());
+            return await p.FindPasswordAsync(file, candidates, ArchiveProcessor.ResolveCodePage(file), CancellationToken.None);
+        }
+        finally { ArchiveProcessor.UseNativeLibrary = old; }
+    }
+
+    public async Task T_Native_MatchesProcess()
+    {
+        var candidates = Enumerable.Range(0, 20).Select(i => "wrong" + i).ToList();
+        foreach (var (name, path, password) in await MakeEncryptedSet())
+        {
+            var list = password is null ? candidates : candidates.Append(password).ToList();
+            var viaExe = await Find(path, list, native: false);
+            var viaDll = await Find(path, list, native: true);
+            Eq(viaExe.Kind, viaDll.Kind, name + " 结果");
+            Eq(viaExe.Password, viaDll.Password, name + " 密码");
+            Eq(password ?? Constants.FakePassword, viaDll.Password, name + " 应找到正确密码");
+            var wrong = await Find(path, candidates, native: true);
+            if (password is not null) Eq(ResultKind.WrongPassword, wrong.Kind, name + " 没有正确密码时");
+        }
+    }
+
+    public async Task T_Native_IsActuallyUsed()
+    {
+        // 只在 Windows 上有 7z.dll；其他系统会退回 7z.exe，这里跳过
+        if (!OperatingSystem.IsWindows()) return;
+        var set = await MakeEncryptedSet();
+        foreach (var (name, path, password) in set)
+        {
+            var r = await SevenZipNative.FindPasswordAsync(_sevenZip, path, new[] { "x", password ?? "y" },
+                new ArchiveProcessor(_client, new AppSettings(), new Sink()).SearchAsync, new Sink(), CancellationToken.None);
+            True(r is not null, name + " 应在进程内处理，而不是退回 7z.exe");
+        }
+    }
+
+    public async Task T_Native_Cancel()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var set = await MakeEncryptedSet();
+        var he = set.First(x => x.Name == "7z 文件名加密").Path;
+        using var cts = new CancellationTokenSource(300);
+        var p = new ArchiveProcessor(_client, new AppSettings(), new Sink());
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var r = await p.FindPasswordAsync(he, Enumerable.Range(0, 5000).Select(i => "w" + i).ToList(), "", cts.Token);
+        Eq(ResultKind.UserStopped, r.Kind);
+        True(sw.ElapsedMilliseconds < 10_000, $"停止应很快生效，实际 {sw.ElapsedMilliseconds} ms");
+    }
+
+    /// <summary>对比两条路径的耗时，结果打印在测试输出里。</summary>
+    public async Task T_Perf_NativeVsProcess()
+    {
+        var set = await MakeEncryptedSet();
+        foreach (var (name, path, password) in set.Where(x => x.Password is not null))
+        {
+            // 7z 的密钥派生本身就慢，用少一些的密码，避免测试太久
+            var count = name.StartsWith("7z") ? 100 : 1000;
+            var list = Enumerable.Range(0, count).Select(i => "wrong" + i).Append(password!).ToList();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var viaExe = await Find(path, list, native: false);
+            var exeMs = sw.ElapsedMilliseconds;
+            sw.Restart();
+            var viaDll = await Find(path, list, native: true);
+            var dllMs = sw.ElapsedMilliseconds;
+            Eq(password, viaExe.Password, name);
+            Eq(password, viaDll.Password, name);
+            Console.WriteLine($"PERF {name}，{count + 1} 个密码：7z.exe {exeMs} ms，7z.dll {dllMs} ms，" +
+                              $"快 {(dllMs == 0 ? exeMs : exeMs / (double)dllMs):0.0} 倍");
+        }
     }
 
     // ---------- 整理方式 ----------

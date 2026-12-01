@@ -348,7 +348,17 @@ public sealed class TaskEngine : IProgressSink
 
     // ---------- IProgressSink ----------
     public void Step(string text) => StepChanged?.Invoke(text);
-    public void PasswordProgress(int index, int total, string password) =>
+    /// <summary>
+    /// 试密码很快时每秒会有上千次进度，全部送到界面会拖慢界面线程；最多每 50 毫秒报告一次，最后一个总会报告。
+    /// </summary>
+    public void PasswordProgress(int index, int total, string password)
+    {
+        var now = Environment.TickCount64;
+        if (index < total && now - Interlocked.Read(ref _lastPasswordProgress) < 50) return;
+        Interlocked.Exchange(ref _lastPasswordProgress, now);
         PasswordProgressChanged?.Invoke(index, total, password);
+    }
+
+    private long _lastPasswordProgress;
     public void ExtractProgress(int percent) => ExtractProgressChanged?.Invoke(percent);
 }

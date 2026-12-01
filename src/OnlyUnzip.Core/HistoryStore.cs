@@ -32,11 +32,16 @@ public sealed class HistoryRecord
     };
 }
 
-/// <summary>历史记录，按天保存为 JSON Lines 文件，追加写入，单条损坏不影响其他记录。</summary>
+/// <summary>
+/// 历史记录，按天保存为 JSON Lines 文件，追加写入，单条损坏不影响其他记录。
+/// 第一次查询时把全部记录读进内存，之后新记录直接加到内存里，搜索不再每次读文件。
+/// </summary>
 public sealed class HistoryStore
 {
     private readonly string _dir;
     private readonly object _lock = new();
+    /// <summary>按时间倒序的全部记录；为空表示还没读过。</summary>
+    private List<HistoryRecord>? _cache;
 
     public HistoryStore(string dir)
     {
@@ -53,6 +58,7 @@ public sealed class HistoryStore
             var file = Path.Combine(_dir, record.Time.ToString("yyyy-MM-dd") + ".jsonl");
             var line = JsonSerializer.Serialize(record, Compact) + "\n";
             File.AppendAllText(file, line, new UTF8Encoding(false));
+            if (_cache is not null) Insert(_cache, record);
         }
         Added?.Invoke(record);
     }
@@ -68,7 +74,16 @@ public sealed class HistoryStore
                 foreach (var r in group) sb.Append(JsonSerializer.Serialize(r, Compact)).Append('\n');
                 File.AppendAllText(file, sb.ToString(), new UTF8Encoding(false));
             }
+            _cache = null;
         }
+    }
+
+    /// <summary>保持倒序插入；新记录几乎总是最新的，通常直接放在最前面。</summary>
+    private static void Insert(List<HistoryRecord> list, HistoryRecord record)
+    {
+        var i = 0;
+        while (i < list.Count && list[i].Time > record.Time) i++;
+        list.Insert(i, record);
     }
 
     public IReadOnlyList<string> GetDays()
@@ -78,16 +93,32 @@ public sealed class HistoryStore
                 .OrderByDescending(d => d).ToList()!;
     }
 
+    private List<HistoryRecord> All()
+    {
+        lock (_lock)
+        {
+            if (_cache is null)
+            {
+                var all = new List<HistoryRecord>();
+                foreach (var day in GetDays())
+                {
+                    var records = ReadDay(day);
+                    for (var i = records.Count - 1; i >= 0; i--) all.Add(records[i]);
+                }
+                _cache = all;
+            }
+            return _cache;
+        }
+    }
+
     /// <summary>读取记录，按时间倒序；可按关键词和状态筛选。</summary>
     public List<HistoryRecord> Query(string? keyword = null, ResultState? state = null, int limit = 5000)
     {
         var result = new List<HistoryRecord>();
-        foreach (var day in GetDays())
+        lock (_lock)
         {
-            var records = ReadDay(day);
-            for (var i = records.Count - 1; i >= 0; i--)
+            foreach (var r in All())
             {
-                var r = records[i];
                 if (state is not null && r.State != state) continue;
                 if (!string.IsNullOrEmpty(keyword) &&
                     !(r.FilePath.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
@@ -96,7 +127,7 @@ public sealed class HistoryStore
                       r.ResultText.Contains(keyword, StringComparison.OrdinalIgnoreCase)))
                     continue;
                 result.Add(r);
-                if (result.Count >= limit) return result;
+                if (result.Count >= limit) break;
             }
         }
         return result;
