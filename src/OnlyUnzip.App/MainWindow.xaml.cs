@@ -38,13 +38,33 @@ public sealed partial class MainWindow : Window
 
         ContentFrame.Navigate(typeof(HomePage));
         if (Services.MigrationMessage is { } msg) ShowInfo(msg, InfoBarSeverity.Success);
+
+        // 处理中在所有页面顶部显示进度条
+        Services.Engine.RunStarted += () => DispatcherQueue.TryEnqueue(() => GlobalProgress.Visibility = Visibility.Visible);
+        Services.Engine.RunFinished += summary => DispatcherQueue.TryEnqueue(() =>
+        {
+            GlobalProgress.Visibility = Visibility.Collapsed;
+            Notifications.NotifyIfInBackground(this, summary);
+        });
     }
 
     private void ApplySettings(AppSettings s)
     {
         if (AppWindow.Presenter is OverlappedPresenter p) p.IsAlwaysOnTop = s.TopMost;
-        ModeBadge.Text = s.Mode == ArchiveMode.Extract ? "解压模式" : "测试模式";
+        PinButton.IsChecked = s.TopMost;
+        ToolTipService.SetToolTip(PinButton, s.TopMost ? "取消置顶" : "窗口置顶");
     }
+
+    private void PinButton_Click(object sender, RoutedEventArgs e)
+    {
+        var on = PinButton.IsChecked == true;
+        Services.Settings.Update(s => s.TopMost = on);
+    }
+
+    private void GlobalProgress_Tapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e) => NavigateHome();
+
+    /// <summary>窗口当前是否在前台。</summary>
+    public bool IsForeground => GetForegroundWindow() == Handle;
 
     private void SaveWindowSize()
     {
@@ -73,18 +93,46 @@ public sealed partial class MainWindow : Window
     private void Root_DragOver(object sender, DragEventArgs e)
     {
         if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        if (DropOverlay.Visibility != Visibility.Visible)
+        {
+            var s = Services.Settings.Snapshot();
+            ExtractTargetHint.Text = s.OutputFolderEnabled && !string.IsNullOrWhiteSpace(s.OutputFolder)
+                ? "解压到 " + s.OutputFolder
+                : "解压到压缩包旁边";
+            DropOverlay.Visibility = Visibility.Visible;
+        }
+        var findOnly = IsOver(FindTarget, e);
         e.AcceptedOperation = DataPackageOperation.Copy;
-        e.DragUIOverride.Caption = Services.Engine.IsBusy ? "加入队列" : "开始处理";
+        e.DragUIOverride.Caption = findOnly ? "只找密码" : Services.Engine.IsBusy ? "解压，排在当前任务之后" : "解压";
+        FindTarget.BorderBrush = (Brush)Application.Current.Resources[findOnly
+            ? "AccentFillColorDefaultBrush" : "ControlStrongStrokeColorDefaultBrush"];
+        ExtractTarget.Opacity = findOnly ? 0.6 : 1;
+    }
+
+    private void Root_DragLeave(object sender, DragEventArgs e)
+    {
+        // 在落点之间移动也会触发离开事件，只有真正离开窗口时才收起
+        var p = e.GetPosition(Root);
+        if (p.X <= 0 || p.Y <= 0 || p.X >= Root.ActualWidth || p.Y >= Root.ActualHeight)
+            DropOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private static bool IsOver(FrameworkElement element, DragEventArgs e)
+    {
+        var p = e.GetPosition(element);
+        return p.X >= 0 && p.Y >= 0 && p.X <= element.ActualWidth && p.Y <= element.ActualHeight;
     }
 
     private async void Root_Drop(object sender, DragEventArgs e)
     {
-        if (e.Handled || !e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        var findOnly = IsOver(FindTarget, e);
+        DropOverlay.Visibility = Visibility.Collapsed;
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
         var items = await e.DataView.GetStorageItemsAsync();
         var paths = items.Select(i => i.Path).Where(p => !string.IsNullOrEmpty(p)).ToList();
         if (paths.Count == 0) return;
-        NavigateHome();
-        Services.Engine.Enqueue(paths);
+        // 不跳转页面，不打断用户正在看的内容；进度显示在顶部
+        Services.Engine.Enqueue(paths, TaskSource.User, findOnly ? ArchiveMode.Test : ArchiveMode.Extract);
     }
 
     // ---------- 提示 ----------
@@ -109,4 +157,7 @@ public sealed partial class MainWindow : Window
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
 }

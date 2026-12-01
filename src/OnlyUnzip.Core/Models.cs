@@ -83,7 +83,7 @@ public static class Constants
     /// <summary>临时解压文件夹的名称前缀，每个任务唯一。</summary>
     public const string TempFolderPrefix = ".OnlyUnzip-tmp-";
 
-    public const string AppName = "OnlyUnzip";
+    public const string AppName = "BetterUnzip";
 }
 
 /// <summary>一个待处理的压缩文件，分卷组只保留首个分卷。</summary>

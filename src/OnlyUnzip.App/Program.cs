@@ -9,7 +9,9 @@ public static class Program
     private static void Main(string[] args)
     {
         WinRT.ComWrappersSupport.InitializeComWrappers();
-        var paths = SingleInstance.NormalizeArgs(args, Environment.CurrentDirectory);
+        // 点击系统通知启动时会带上以 ---- 开头的激活参数，它不是文件路径
+        var paths = SingleInstance.NormalizeArgs(args.Where(a => !a.StartsWith("----", StringComparison.Ordinal)),
+            Environment.CurrentDirectory);
         // 已有实例在运行时，把拖到 exe 上的文件转给它，然后直接退出
         var instance = SingleInstance.TryStart(Constants.AppName, paths);
         if (instance is null) return;

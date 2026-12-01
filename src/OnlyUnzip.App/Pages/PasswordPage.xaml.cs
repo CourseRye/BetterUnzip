@@ -27,48 +27,15 @@ public sealed partial class PasswordPage : Page
 
     private void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args) => Reload();
 
-    // ---------- 临时密码 ----------
-
-    private void TempBox_TextChanged(object sender, TextChangedEventArgs e)
-    {
-        var list = PasswordImport.ParseText(TempBox.Text);
-        Services.Engine.TempPasswords = list;
-        TempHeader.Text = list.Count == 0 ? "临时密码" : $"临时密码（{list.Count} 个）";
-    }
-
-    private async void PasteTemp_Click(object sender, RoutedEventArgs e)
-    {
-        var content = Clipboard.GetContent();
-        if (!content.Contains(StandardDataFormats.Text)) return;
-        var text = await content.GetTextAsync();
-        TempBox.Text = string.IsNullOrEmpty(TempBox.Text) ? text : TempBox.Text.TrimEnd() + "\r" + text;
-    }
-
-    private void ClearTemp_Click(object sender, RoutedEventArgs e) => TempBox.Text = string.Empty;
-
-    private void TempToStore_Click(object sender, RoutedEventArgs e)
-    {
-        var added = Services.Passwords.Add(PasswordImport.ParseText(TempBox.Text));
-        Services.MainWindow?.ShowInfo($"已写入密码本，新增 {added} 个", InfoBarSeverity.Success);
-    }
-
     // ---------- 密码本 ----------
 
-    private async void Add_Click(object sender, RoutedEventArgs e)
+    private void AddBox_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
     {
-        var box = new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Height = 200, PlaceholderText = "每行一个密码" };
-        var dialog = new ContentDialog
-        {
-            Title = "添加密码",
-            Content = box,
-            PrimaryButtonText = "添加",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = XamlRoot,
-        };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-        var added = Services.Passwords.Add(PasswordImport.ParseText(box.Text));
-        Services.MainWindow?.ShowInfo($"新增 {added} 个密码", InfoBarSeverity.Success);
+        if (e.Key != Windows.System.VirtualKey.Enter) return;
+        e.Handled = true;
+        var added = Services.Passwords.Add(PasswordImport.ParseText(AddBox.Text).Select(p => p.Trim()).Where(p => p.Length > 0));
+        AddBox.Text = string.Empty;
+        AddBox.PlaceholderText = added > 0 ? $"已保存 {added} 个，可以继续添加" : "这个密码已经在密码本里了";
     }
 
     private async void Import_Click(object sender, RoutedEventArgs e)
@@ -95,23 +62,7 @@ public sealed partial class PasswordPage : Page
             if (entries is not null) Services.Passwords.Import(entries);
         }
         var added = Services.Passwords.Add(PasswordImport.ReadFromFiles(others.Except(json)));
-        Services.MainWindow?.ShowInfo($"导入完成，新增 {added} 个文本密码，旧版密码本 {pkl.Count} 个", InfoBarSeverity.Success);
-    }
-
-    private void ImportZone_DragOver(object sender, DragEventArgs e)
-    {
-        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
-        e.AcceptedOperation = DataPackageOperation.Copy;
-        e.DragUIOverride.Caption = "导入密码";
-        e.Handled = true;
-    }
-
-    private async void ImportZone_Drop(object sender, DragEventArgs e)
-    {
-        e.Handled = true;
-        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
-        var items = await e.DataView.GetStorageItemsAsync();
-        ImportFiles(items.OfType<StorageFile>().Select(f => f.Path).ToList());
+        Services.MainWindow?.ShowInfo($"已导入，新增 {added} 个密码" + (pkl.Count > 0 ? $"，另有 {pkl.Count} 个旧版密码本" : ""), InfoBarSeverity.Success);
     }
 
     private async void Export_Click(object sender, RoutedEventArgs e)
@@ -122,18 +73,21 @@ public sealed partial class PasswordPage : Page
         Services.MainWindow?.ShowInfo("已导出到 " + path, InfoBarSeverity.Success);
     }
 
-    private async void Delete_Click(object sender, RoutedEventArgs e)
+    private void Delete_Click(object sender, RoutedEventArgs e)
     {
-        var selected = PasswordList.SelectedItems.OfType<PasswordEntry>().Select(p => p.Password).ToList();
+        var selected = PasswordList.SelectedItems.OfType<PasswordEntry>().ToList();
         if (selected.Count == 0) return;
-        var dialog = new ContentDialog
+        Services.Passwords.Delete(selected.Select(p => p.Password));
+        // 不弹确认框：直接删除，并提供撤销
+        var undo = new Button { Content = "撤销" };
+        undo.Click += (_, _) =>
         {
-            Title = $"删除 {selected.Count} 个密码？",
-            Content = "删除前会自动备份密码本，备份保存在数据目录的 backup 文件夹。",
-            PrimaryButtonText = "删除",
-            CloseButtonText = "取消",
-            XamlRoot = XamlRoot,
+            Services.Passwords.Import(selected);
+            PageInfo.IsOpen = false;
         };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary) Services.Passwords.Delete(selected);
+        PageInfo.Message = $"已删除 {selected.Count} 个密码";
+        PageInfo.Severity = InfoBarSeverity.Informational;
+        PageInfo.ActionButton = undo;
+        PageInfo.IsOpen = true;
     }
 }

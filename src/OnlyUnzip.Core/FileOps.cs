@@ -26,7 +26,14 @@ public sealed class AppPaths
         var appDir = AppContext.BaseDirectory;
         var portable = Path.Combine(appDir, "data");
         if (IsWritable(appDir)) return new AppPaths(portable, appDir);
-        var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Constants.AppName);
+        var localRoot = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var local = Path.Combine(localRoot, Constants.AppName);
+        // 改名前的数据目录：首次使用新名称时整体搬过来
+        var old = Path.Combine(localRoot, "OnlyUnzip");
+        if (!Directory.Exists(local) && Directory.Exists(old))
+        {
+            try { Directory.Move(old, local); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
         return new AppPaths(local, appDir);
     }
 

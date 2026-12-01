@@ -9,103 +9,96 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- 常用开关，对应旧版首页的悬浮按钮 -->
-        <StackPanel Grid.Row="0" Spacing="8">
-            <StackPanel Orientation="Horizontal" Spacing="8">
-                <ToggleButton x:Name="TestModeButton" Content="测试密码" Click="Mode_Click" Tag="test" />
-                <ToggleButton x:Name="ExtractModeButton" Content="解压" Click="Mode_Click" Tag="extract" />
-            </StackPanel>
-            <Grid ColumnSpacing="12" RowSpacing="0">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
-                <CheckBox x:Name="UnknownBox" Content="处理未知格式" MinWidth="0" Click="Quick_Click" />
-                <CheckBox x:Name="RecursiveBox" Grid.Column="1" Content="递归解压" MinWidth="0" Click="Quick_Click" />
-                <CheckBox x:Name="DeleteBox" Grid.Row="1" Content="成功后删除源文件" MinWidth="0" Click="Quick_Click" />
-                <CheckBox x:Name="TopBox" Grid.Row="1" Grid.Column="1" Content="窗口置顶" MinWidth="0" Click="Quick_Click" />
-            </Grid>
-        </StackPanel>
-
-        <!-- 拖放区，任务进行中切换为进度面板 -->
-        <Grid Grid.Row="1" MinHeight="200">
+        <!-- 拖放区；处理中切换为进度卡片 -->
+        <Grid Grid.Row="0" MinHeight="190">
             <Grid x:Name="DropZone">
                 <Rectangle RadiusX="12" RadiusY="12" StrokeThickness="2" StrokeDashArray="4,3"
                            Stroke="{ThemeResource ControlStrongStrokeColorDefaultBrush}"
                            Fill="{ThemeResource LayerFillColorDefaultBrush}" />
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10" Padding="16">
-                    <FontIcon Glyph="&#xE896;" FontSize="40" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                    <TextBlock Text="拖入压缩文件或文件夹" HorizontalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                    <TextBlock x:Name="DropHint" HorizontalAlignment="Center" Style="{StaticResource HintText}" TextAlignment="Center" />
-                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
-                        <Button Content="选择文件" Click="PickFiles_Click" />
-                        <Button Content="选择文件夹" Click="PickFolder_Click" />
-                    </StackPanel>
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" Padding="16">
+                    <FontIcon Glyph="&#xE896;" FontSize="36" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                    <TextBlock Text="拖入压缩包或文件夹" HorizontalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                    <TextBlock x:Name="DropHint" HorizontalAlignment="Center" TextAlignment="Center" Style="{StaticResource HintText}" />
+                    <HyperlinkButton x:Name="PickButton" Content="选择文件" HorizontalAlignment="Center" Click="PickFiles_Click" />
                 </StackPanel>
             </Grid>
 
             <Border x:Name="ProgressPanel" Visibility="Collapsed" Style="{StaticResource CardBorder}">
-                <StackPanel Spacing="8">
-                    <Grid>
-                        <TextBlock x:Name="FileIndexText" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                        <TextBlock x:Name="ElapsedText" HorizontalAlignment="Right" Style="{StaticResource HintText}" />
+                <StackPanel Spacing="8" VerticalAlignment="Center">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock x:Name="CurrentFileText" Style="{StaticResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="StageText" Style="{StaticResource HintText}" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <DropDownButton Grid.Column="1" Content="停止" VerticalAlignment="Top">
+                            <DropDownButton.Flyout>
+                                <MenuFlyout Placement="BottomEdgeAlignedRight">
+                                    <MenuFlyoutItem Text="立即停止" Click="StopNow_Click" />
+                                    <MenuFlyoutItem Text="处理完当前文件再停" Click="StopAfter_Click" />
+                                </MenuFlyout>
+                            </DropDownButton.Flyout>
+                        </DropDownButton>
                     </Grid>
-                    <TextBlock x:Name="CurrentFileText" TextTrimming="CharacterEllipsis" />
-                    <TextBlock x:Name="StepText" Style="{StaticResource HintText}" />
-                    <TextBlock x:Name="PasswordText" Style="{StaticResource HintText}" TextTrimming="CharacterEllipsis" />
-                    <ProgressBar x:Name="PasswordBar" Maximum="100" />
-                    <TextBlock Text="解压进度" Style="{StaticResource HintText}" />
-                    <ProgressBar x:Name="ExtractBar" Maximum="100" />
-                    <TextBlock x:Name="QueueText" Style="{StaticResource HintText}" />
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                        <Button Content="立即停止" Click="StopNow_Click" Style="{StaticResource AccentButtonStyle}" />
-                        <Button Content="完成当前文件后停止" Click="StopAfter_Click" />
-                    </StackPanel>
+                    <ProgressBar x:Name="StageBar" Maximum="100" />
+                    <TextBlock x:Name="OverallText" Style="{StaticResource HintText}" />
                 </StackPanel>
             </Border>
         </Grid>
 
-        <!-- 本轮结果 -->
-        <Grid Grid.Row="2" RowSpacing="6">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
-            </Grid.RowDefinitions>
-            <InfoBar x:Name="SummaryBar" Grid.Row="0" IsOpen="False" IsClosable="True" />
-            <TextBlock Grid.Row="1" Text="本次处理结果" Style="{StaticResource HintText}" />
-            <ListView x:Name="ResultList" Grid.Row="2" SelectionMode="Single" IsRightTapEnabled="True"
-                      RightTapped="ResultList_RightTapped" DoubleTapped="ResultList_DoubleTapped">
-                <ListView.ItemTemplate>
-                    <DataTemplate x:DataType="local:ResultRow">
-                        <Grid ColumnSpacing="10" Padding="0,6">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <FontIcon Glyph="{x:Bind Glyph}" Foreground="{x:Bind Brush}" FontSize="16" VerticalAlignment="Top" Margin="0,2,0,0" />
-                            <StackPanel Grid.Column="1">
-                                <TextBlock Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" />
-                                <TextBlock Text="{x:Bind Subtitle}" Style="{StaticResource HintText}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+        <!-- 本次要先试的密码：只在本次运行中有效，用上的会自动存进密码本 -->
+        <StackPanel Grid.Row="1" Spacing="6">
+            <TextBox x:Name="PasswordInput" PlaceholderText="知道密码就粘贴在这里，按回车，会最先尝试"
+                     KeyDown="PasswordInput_KeyDown" />
+            <ItemsControl x:Name="PasswordChips">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <StackPanel Orientation="Horizontal" Spacing="6" />
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="x:String">
+                        <Button Click="RemoveChip_Click" Tag="{x:Bind}" Padding="8,2" ToolTipService.ToolTip="移除">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <TextBlock Text="{x:Bind}" />
+                                <FontIcon Glyph="&#xE711;" FontSize="10" />
                             </StackPanel>
-                        </Grid>
+                        </Button>
                     </DataTemplate>
-                </ListView.ItemTemplate>
-                <ListView.ContextFlyout>
-                    <MenuFlyout>
-                        <MenuFlyoutItem Text="打开源文件位置" Click="OpenSource_Click" />
-                        <MenuFlyoutItem Text="打开解压位置" Click="OpenExtract_Click" />
-                        <MenuFlyoutItem Text="复制密码" Click="CopyPassword_Click" />
-                    </MenuFlyout>
-                </ListView.ContextFlyout>
-            </ListView>
-        </Grid>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </StackPanel>
+
+        <InfoBar x:Name="SummaryBar" Grid.Row="2" IsOpen="False" IsClosable="True" />
+
+        <ListView x:Name="ResultList" Grid.Row="3" SelectionMode="None" IsItemClickEnabled="False">
+            <ListView.ItemTemplate>
+                <DataTemplate x:DataType="local:ResultRow">
+                    <Grid ColumnSpacing="10" Padding="0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Glyph="{x:Bind Glyph}" Foreground="{x:Bind Brush}" FontSize="16" VerticalAlignment="Top" Margin="0,2,0,0" />
+                        <StackPanel Grid.Column="1">
+                            <TextBlock Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{x:Bind Subtitle}" Style="{StaticResource HintText}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <Button Content="打开" Visibility="{x:Bind CanOpen}" Click="Open_Click" />
+                            <Button Content="复制密码" Visibility="{x:Bind CanCopyPassword}" Click="CopyPassword_Click" />
+                        </StackPanel>
+                    </Grid>
+                </DataTemplate>
+            </ListView.ItemTemplate>
+        </ListView>
     </Grid>
 </Page>

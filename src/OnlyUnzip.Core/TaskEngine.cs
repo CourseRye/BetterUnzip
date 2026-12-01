@@ -29,7 +29,8 @@ public sealed class RunSummary
 /// </summary>
 public sealed class TaskEngine : IProgressSink
 {
-    private sealed record Batch(List<string> Paths, TaskSource Source, int Depth);
+    /// <summary>Mode 为空时使用设置里的模式。</summary>
+    private sealed record Batch(List<string> Paths, TaskSource Source, int Depth, ArchiveMode? Mode = null);
 
     private const int MaxRecursiveDepth = 10;
 
@@ -81,13 +82,14 @@ public sealed class TaskEngine : IProgressSink
         get { lock (_lock) return _queue.Count; }
     }
 
-    public void Enqueue(IEnumerable<string> paths, TaskSource source = TaskSource.User)
+    /// <param name="mode">本批文件的处理方式；为空时使用设置里的模式</param>
+    public void Enqueue(IEnumerable<string> paths, TaskSource source = TaskSource.User, ArchiveMode? mode = null)
     {
         var list = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
         if (list.Count == 0) return;
         lock (_lock)
         {
-            _queue.AddLast(new Batch(list, source, 0));
+            _queue.AddLast(new Batch(list, source, 0, mode));
             EnsureWorkerLocked();
         }
         QueueChanged?.Invoke(QueuedBatches);
@@ -193,6 +195,7 @@ public sealed class TaskEngine : IProgressSink
     private async Task ProcessBatchAsync(Batch batch)
     {
         var s = _settings.Snapshot();
+        if (batch.Mode is { } mode) s.Mode = mode;
         var client = new SevenZipClient(_sevenZipPath(s));
         if (!client.IsAvailable)
         {
@@ -288,7 +291,7 @@ public sealed class TaskEngine : IProgressSink
         if (s.Mode == ArchiveMode.Extract && s.RecursiveExtract && extractedForRecursion.Count > 0 &&
             batch.Depth < MaxRecursiveDepth && !_stopNow.IsCancellationRequested && !_stopAfterCurrent)
         {
-            lock (_lock) _queue.AddFirst(new Batch(extractedForRecursion, TaskSource.Recursive, batch.Depth + 1));
+            lock (_lock) _queue.AddFirst(new Batch(extractedForRecursion, TaskSource.Recursive, batch.Depth + 1, ArchiveMode.Extract));
         }
     }
 
@@ -392,9 +395,8 @@ public sealed class TaskEngine : IProgressSink
                 _sessionPasswords.Remove(pw);
                 _sessionPasswords.Insert(0, pw);
             }
-            // 只存在于临时密码中的密码不计入密码本，与旧版一致
-            if (!(TempPasswords.Contains(pw) && !_passwords.Contains(pw)))
-                _passwords.IncreaseUseCount(new[] { pw });
+            // 用上的密码都存进密码本，包括首页临时输入的密码
+            _passwords.IncreaseUseCount(new[] { pw });
         }
 
         try { _history.Add(HistoryRecord.From(item, s.Mode)); }

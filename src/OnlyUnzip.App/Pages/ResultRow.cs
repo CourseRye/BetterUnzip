@@ -12,6 +12,9 @@ public sealed class ResultRow
     {
         FilePath = filePath;
         ExtractPath = extractPath;
+        CanOpen = state == ResultState.Success && !string.IsNullOrEmpty(extractPath);
+        CanCopyPassword = state == ResultState.Success && string.IsNullOrEmpty(extractPath) &&
+                          !string.IsNullOrEmpty(password) && password != "无密码";
         Password = password;
         Title = Path.GetFileName(filePath);
         var parts = new List<string> { time.ToString("MM-dd HH:mm:ss"), resultText };
@@ -26,13 +29,17 @@ public sealed class ResultRow
         };
     }
 
-    public static ResultRow From(ArchiveItem item) =>
-        new(item.FilePath, item.Result.State, item.Result.Text, item.Result.PasswordText, item.ExtractPath,
+    public static ResultRow From(ArchiveItem item, ArchiveMode mode) =>
+        new(item.FilePath, item.Result.State,
+            item.Result.IsSuccess ? (mode == ArchiveMode.Extract ? "已解压" : "已找到密码") : item.Result.Text,
+            item.Result.PasswordText, item.ExtractPath,
             string.Join("；", item.Notes.Append(item.Result.Detail ?? "").Where(x => x.Length > 0)), item.FinishedAt);
 
     public static ResultRow From(HistoryRecord r) =>
         new(r.FilePath, r.State, $"{r.Mode} {r.ResultText}", r.Password, r.ExtractPath, r.Detail, r.Time);
 
+    public bool CanOpen { get; }
+    public bool CanCopyPassword { get; }
     public string FilePath { get; }
     public string? ExtractPath { get; }
     public string Password { get; }

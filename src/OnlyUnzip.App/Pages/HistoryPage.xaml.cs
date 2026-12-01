@@ -81,6 +81,11 @@ public sealed partial class HistoryPage : Page
         Services.MainWindow?.NavigateHome();
     }
 
+    private void OpenRow_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is ResultRow row) Services.OpenInExplorer(row.ExtractPath);
+    }
+
     private void OpenSource_Click(object sender, RoutedEventArgs e) => Services.OpenInExplorer(_contextRow?.FilePath);
 
     private void OpenExtract_Click(object sender, RoutedEventArgs e) => Services.OpenInExplorer(_contextRow?.ExtractPath);

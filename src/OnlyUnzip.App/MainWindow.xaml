@@ -3,22 +3,29 @@
     x:Class="OnlyUnzip.App.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="OnlyUnzip">
-    <Grid x:Name="Root" AllowDrop="True" DragOver="Root_DragOver" Drop="Root_Drop">
+    Title="BetterUnzip">
+    <Grid x:Name="Root" AllowDrop="True" DragEnter="Root_DragOver" DragOver="Root_DragOver" DragLeave="Root_DragLeave" Drop="Root_Drop">
         <Grid.RowDefinitions>
             <RowDefinition Height="40" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="16,0,0,0">
+        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="16,0,0,0" Margin="0,0,190,0">
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="10">
                 <Image Source="ms-appx:///Assets/app.ico" Width="16" Height="16" />
-                <TextBlock x:Name="TitleText" Text="OnlyUnzip" Style="{StaticResource CaptionTextBlockStyle}" />
-                <TextBlock x:Name="ModeBadge" Text="" Style="{StaticResource CaptionTextBlockStyle}"
-                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                <TextBlock x:Name="TitleText" Text="BetterUnzip" Style="{StaticResource CaptionTextBlockStyle}" />
             </StackPanel>
         </Grid>
+        <!-- 置顶按钮放在标题栏，不参与拖动窗口 -->
+        <ToggleButton x:Name="PinButton" Grid.Row="0" HorizontalAlignment="Right" Margin="0,4,144,4"
+                      Padding="8,4" Background="Transparent" BorderThickness="0"
+                      Click="PinButton_Click" ToolTipService.ToolTip="窗口置顶">
+            <FontIcon Glyph="&#xE718;" FontSize="14" />
+        </ToggleButton>
+        <!-- 处理进度：任何页面都能看到，点一下回到首页 -->
+        <ProgressBar x:Name="GlobalProgress" Grid.Row="0" VerticalAlignment="Bottom" IsIndeterminate="True"
+                     Visibility="Collapsed" Tapped="GlobalProgress_Tapped" />
 
         <InfoBar x:Name="GlobalInfo" Grid.Row="1" IsOpen="False" Margin="12,0,12,4" />
 
@@ -49,5 +56,33 @@
             </NavigationView.FooterMenuItems>
             <Frame x:Name="ContentFrame" />
         </NavigationView>
+
+        <!-- 拖入时出现：大落点解压，小落点只找密码。任何页面都一样 -->
+        <Grid x:Name="DropOverlay" Grid.Row="1" Grid.RowSpan="2" Visibility="Collapsed" Padding="16"
+              Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}" RowSpacing="12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="3*" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <Border x:Name="ExtractTarget" CornerRadius="12" BorderThickness="2"
+                    BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                    Background="{ThemeResource AccentFillColorTertiaryBrush}">
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                    <FontIcon Glyph="&#xE896;" FontSize="36" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+                    <TextBlock Text="松开即解压" HorizontalAlignment="Center" Style="{StaticResource SubtitleTextBlockStyle}"
+                               Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+                    <TextBlock x:Name="ExtractTargetHint" HorizontalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource TextOnAccentFillColorSecondaryBrush}" />
+                </StackPanel>
+            </Border>
+            <Border x:Name="FindTarget" Grid.Row="1" CornerRadius="12" BorderThickness="2"
+                    BorderBrush="{ThemeResource ControlStrongStrokeColorDefaultBrush}"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                    <FontIcon Glyph="&#xE721;" FontSize="18" />
+                    <TextBlock Text="拖到这里：只找密码，不解压" VerticalAlignment="Center" />
+                </StackPanel>
+            </Border>
+        </Grid>
     </Grid>
 </Window>

@@ -67,6 +67,10 @@ public sealed class AppSettings
     public List<RenameRule> RenameRules { get; set; } = new();
     public bool FixExtension { get; set; } = true;
 
+    // 通知
+    /// <summary>窗口不在前台时，处理完成后发系统通知。</summary>
+    public bool NotifyWhenDone { get; set; } = true;
+
     // 监视文件夹
     public bool WatchEnabled { get; set; }
     public List<string> WatchFolders { get; set; } = new();

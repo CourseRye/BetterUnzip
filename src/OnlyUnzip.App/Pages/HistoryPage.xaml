@@ -38,12 +38,14 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <FontIcon Glyph="{x:Bind Glyph}" Foreground="{x:Bind Brush}" FontSize="16" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1">
                             <TextBlock Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" />
                             <TextBlock Text="{x:Bind Subtitle}" Style="{StaticResource HintText}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
                         </StackPanel>
+                        <Button Grid.Column="2" Content="打开" Visibility="{x:Bind CanOpen}" Click="OpenRow_Click" VerticalAlignment="Center" />
                     </Grid>
                 </DataTemplate>
             </ListView.ItemTemplate>

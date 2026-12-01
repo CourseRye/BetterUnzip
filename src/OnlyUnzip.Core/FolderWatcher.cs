@@ -103,7 +103,7 @@ public sealed class FolderWatcher : IDisposable
         }
         foreach (var old in _handled.Where(kv => DateTime.Now - kv.Value > TimeSpan.FromMinutes(10)).ToList())
             _handled.TryRemove(old.Key, out _);
-        if (ready.Count > 0) _engine.Enqueue(ready, TaskSource.Watch);
+        if (ready.Count > 0) _engine.Enqueue(ready, TaskSource.Watch, ArchiveMode.Extract);
     }
 
     private static bool CanOpenExclusive(string path)
