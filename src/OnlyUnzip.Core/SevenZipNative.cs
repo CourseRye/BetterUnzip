@@ -163,15 +163,25 @@ public static class SevenZipNative
                 {
                     return ArchiveResult.Fail(ResultKind.UserStopped);
                 }
-                for (var i = start; i < end; i++)
+                // 通过预检的少数密码一起交给 7z.dll 验证，再按原来的顺序取第一个
+                var passed = Enumerable.Range(start, end - start).Where(i => pass[i - start]).ToList();
+                if (passed.Count == 0) continue;
+                sink.PasswordProgress(passed[0] + 1, n, candidates[passed[0]]);
+                using var gate = new SemaphoreSlim(Math.Max(2, Environment.ProcessorCount));
+                var checks = passed.Select(async i =>
                 {
-                    if (!pass[i - start]) continue;
-                    sink.PasswordProgress(i + 1, n, candidates[i]);
-                    ArchiveResult r;
-                    try { r = await verify(candidates[i], ct).ConfigureAwait(false); }
-                    catch (OperationCanceledException) { return ArchiveResult.Fail(ResultKind.UserStopped); }
+                    await gate.WaitAsync(ct).ConfigureAwait(false);
+                    try { return await verify(candidates[i], ct).ConfigureAwait(false); }
+                    finally { gate.Release(); }
+                }).ToList();
+                ArchiveResult[] results;
+                try { results = await Task.WhenAll(checks).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return ArchiveResult.Fail(ResultKind.UserStopped); }
+                for (var k = 0; k < passed.Count; k++)
+                {
+                    var r = results[k];
                     if (r.Kind == ResultKind.WrongPassword) continue;
-                    return r.IsSuccess ? ArchiveResult.Success(candidates[i]) : r;
+                    return r.IsSuccess ? ArchiveResult.Success(candidates[passed[k]]) : r;
                 }
             }
             return ct.IsCancellationRequested ? ArchiveResult.Fail(ResultKind.UserStopped) : ArchiveResult.Fail(ResultKind.WrongPassword);

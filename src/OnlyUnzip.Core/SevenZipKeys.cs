@@ -14,20 +14,26 @@ namespace OnlyUnzip.Core;
 /// </summary>
 public sealed class SevenZipKeyProbe
 {
-    private enum NextCoder { Lzma, Lzma2 }
+    /// <summary>解密后的数据交给谁：LZMA、LZMA2，或者直接就是 7z 头部（只加密、不压缩的小头部）。</summary>
+    private enum NextCoder { Lzma, Lzma2, Header }
 
     private readonly NextCoder _next;
     private readonly byte[] _iv;
     private readonly byte[] _firstBlock;
+    private readonly ulong _unpackSize;
 
-    private SevenZipKeyProbe(int cycles, byte[] salt, byte[] iv, byte[] firstBlock, NextCoder next)
+    private SevenZipKeyProbe(int cycles, byte[] salt, byte[] iv, byte[] firstBlock, NextCoder next, ulong unpackSize)
     {
         Cycles = cycles;
         Salt = salt;
         _iv = iv;
         _firstBlock = firstBlock;
         _next = next;
+        _unpackSize = unpackSize;
     }
+
+    /// <summary>读不出预检参数的原因，用于排查。</summary>
+    public static string? LastFailure { get; private set; }
 
     public int Cycles { get; }
     public byte[] Salt { get; }
@@ -42,12 +48,21 @@ public sealed class SevenZipKeyProbe
         aes.Key = key;
         var plain = aes.DecryptCbc(_firstBlock, _iv, PaddingMode.None);
         var b = plain[0];
-        if (_next == NextCoder.Lzma) return b == 0; // LZMA 数据的第一个字节总是 0
-        // LZMA2 的第一块必须重置字典：0 是空数据，1 是不压缩的块，0xE0 起是带属性的 LZMA 块
-        if (b is 0 or 1) return true;
+        switch (_next)
+        {
+            case NextCoder.Lzma:
+                return b == 0; // LZMA 数据的第一个字节总是 0
+            case NextCoder.Header:
+                return b == 0x01 && plain[1] is >= 0x02 and <= 0x05; // 头部以 kHeader 开始，后面是属性、数据或文件信息
+        }
+        // LZMA2 的第一块必须重置字典：0 是空数据，1 是不压缩的块，0xE0 起是带属性的 LZMA 块；
+        // 块里写的解压后大小不会超过整段数据的大小
+        if (b == 0) return _unpackSize == 0;
+        if (b == 1) return (ulong)((plain[1] << 8) | plain[2]) + 1 <= _unpackSize;
         if (b < 0xE0) return false;
+        var chunk = (ulong)(((b & 0x1F) << 16) | (plain[1] << 8) | plain[2]) + 1;
         var props = plain[5];
-        return props < 225 && props % 9 + props / 9 % 5 <= 4;
+        return chunk <= _unpackSize && props < 225 && props % 9 + props / 9 % 5 <= 4;
     }
 
     /// <summary>读取 7z 文件开头和头部，找到第一段加密数据；不是这类 7z、或任何地方读不懂时返回 null。</summary>
@@ -55,11 +70,15 @@ public sealed class SevenZipKeyProbe
     {
         try
         {
-            return Read(s);
+            LastFailure = null;
+            var probe = Read(s);
+            if (probe is null) LastFailure ??= "不是加密的 LZMA/LZMA2 数据";
+            return probe;
         }
         catch (Exception e) when (e is InvalidDataException or IOException or EndOfStreamException
                                       or ArgumentException or IndexOutOfRangeException or OverflowException)
         {
+            LastFailure = e.GetType().Name + "：" + e.Message + " " + e.StackTrace?.Split('\n').FirstOrDefault()?.Trim();
             return null;
         }
     }
@@ -84,8 +103,13 @@ public sealed class SevenZipKeyProbe
             // 压缩（可能也加密）过的头部
             var info = ReadStreamsInfo(r);
             if (info.Folders.Count == 0) return null;
-            var aes = FindProbe(s, info, 0);
+            var aes = FindProbe(s, info, 0, isHeader: true);
             if (aes is not null) return aes;
+            if (info.Folders[0].Coders.Any(c => c.Id.AsSpan().SequenceEqual(AesId)))
+            {
+                LastFailure = "头部加密方式不认识：" + string.Join(" + ", info.Folders[0].Coders.Select(c => Convert.ToHexString(c.Id)));
+                return null;
+            }
             header = DecodeHeader(s, info);
             r = new Reader(header);
             id = r.Byte();
@@ -243,7 +267,7 @@ public sealed class SevenZipKeyProbe
     private static readonly byte[] Lzma2Id = { 0x21 };
 
     /// <summary>第 index 段数据如果是“AES → LZMA/LZMA2”，读出解密需要的参数和第一个加密块。</summary>
-    private static SevenZipKeyProbe? FindProbe(Stream s, StreamsInfo info, int index)
+    private static SevenZipKeyProbe? FindProbe(Stream s, StreamsInfo info, int index, bool isHeader = false)
     {
         var f = info.Folders[index];
         int inStart = 0, outStart = 0;
@@ -253,21 +277,32 @@ public sealed class SevenZipKeyProbe
             if (coder.Id.AsSpan().SequenceEqual(AesId) && coder.NumIn == 1 && coder.NumOut == 1)
             {
                 var packedSlot = f.Packed.IndexOf(inStart);
+                if (packedSlot < 0) return null;
                 var bind = f.Bind.FindIndex(b => b.Out == outStart);
-                if (packedSlot < 0 || bind < 0) return null;
-                var nextIn = f.Bind[bind].In;
-                var next = CoderOfIn(f, nextIn);
                 NextCoder kind;
-                if (next.Id.AsSpan().SequenceEqual(LzmaId)) kind = NextCoder.Lzma;
-                else if (next.Id.AsSpan().SequenceEqual(Lzma2Id)) kind = NextCoder.Lzma2;
-                else return null;
+                ulong unpack;
+                if (bind < 0)
+                {
+                    // AES 的输出就是最终结果：只有头部可以这样检查
+                    if (!isHeader) return null;
+                    kind = NextCoder.Header;
+                    unpack = f.UnpackSizes[outStart];
+                }
+                else
+                {
+                    var (next, nextOut) = CoderOfIn(f, f.Bind[bind].In);
+                    if (next.Id.AsSpan().SequenceEqual(LzmaId)) kind = NextCoder.Lzma;
+                    else if (next.Id.AsSpan().SequenceEqual(Lzma2Id)) kind = NextCoder.Lzma2;
+                    else return null;
+                    unpack = f.UnpackSizes[nextOut];
+                }
 
                 if (!ParseAesProps(coder.Props, out var cycles, out var salt, out var iv)) return null;
                 var stream = info.Folders.Take(index).Sum(x => x.Packed.Count) + packedSlot;
                 if (stream >= info.PackSizes.Count || info.PackSizes[stream] < 16) return null;
                 var offset = 32 + (long)info.PackPos;
                 for (var i = 0; i < stream; i++) offset += (long)info.PackSizes[i];
-                return new SevenZipKeyProbe(cycles, salt, iv, ReadAt(s, offset, 16), kind);
+                return new SevenZipKeyProbe(cycles, salt, iv, ReadAt(s, offset, 16), kind, unpack);
             }
             inStart += coder.NumIn;
             outStart += coder.NumOut;
@@ -275,13 +310,15 @@ public sealed class SevenZipKeyProbe
         return null;
     }
 
-    private static Coder CoderOfIn(Folder f, int inIndex)
+    /// <summary>某个输入流属于哪个编码器，以及这个编码器第一个输出流的编号。</summary>
+    private static (Coder Coder, int FirstOut) CoderOfIn(Folder f, int inIndex)
     {
-        var start = 0;
+        int start = 0, outStart = 0;
         foreach (var c in f.Coders)
         {
-            if (inIndex < start + c.NumIn) return c;
+            if (inIndex < start + c.NumIn) return (c, outStart);
             start += c.NumIn;
+            outStart += c.NumOut;
         }
         throw new InvalidDataException();
     }

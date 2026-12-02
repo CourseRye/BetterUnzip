@@ -427,12 +427,14 @@ public sealed class Tests
             ("文件名不加密 LZMA", await MakeArchive(Out("k3.7z"), new[] { small, big }, "密码 3", extra: new[] { "-m0=LZMA" }), "密码 3"),
             ("头部不压缩", await MakeArchive(Out("k4.7z"), new[] { small, big }, "kpw4", extra: new[] { "-mhc=off" }), "kpw4"),
             ("文件名加密 LZMA", await MakeArchive(Out("k5.7z"), new[] { small, big }, "kpw5", encryptHeaders: true, extra: new[] { "-m0=LZMA" }), "kpw5"),
+            ("单个文件文件名加密", await MakeArchive(Out("k6.7z"), new[] { small }, "kpw6", encryptHeaders: true), "kpw6"),
+            ("单个大文件文件名加密", await MakeArchive(Out("k7.7z"), new[] { big }, "kpw7", encryptHeaders: true), "kpw7"),
         };
         foreach (var (name, path, password) in cases)
         {
             using var s = File.OpenRead(path);
             var probe = SevenZipKeyProbe.TryRead(s);
-            True(probe is not null, name + " 应能读出加密参数");
+            True(probe is not null, name + " 应能读出加密参数：" + SevenZipKeyProbe.LastFailure);
             True(probe!.MayMatch(SevenZipKeyCache.Derive(password, probe.Cycles, probe.Salt)), name + " 正确密码必须通过预检");
             var passed = Wrong("w", 300).Count(w => probe.MayMatch(SevenZipKeyCache.Derive(w, probe.Cycles, probe.Salt)));
             Console.WriteLine($"INFO {name}：300 个错误密码有 {passed} 个通过预检");
@@ -454,7 +456,7 @@ public sealed class Tests
             using (var fs = File.OpenRead(path))
             {
                 var probe = SevenZipKeyProbe.TryRead(fs);
-                Console.WriteLine($"INFO {Path.GetFileName(path)} 预检参数：{(probe is null ? "读不出" : $"轮数 {probe.Cycles}，盐 {probe.Salt.Length} 字节")}");
+                Console.WriteLine($"INFO {Path.GetFileName(path)} 预检参数：{(probe is null ? "读不出，" + SevenZipKeyProbe.LastFailure : $"轮数 {probe.Cycles}，盐 {probe.Salt.Length} 字节")}");
                 if (probe is not null)
                 {
                     var t0 = System.Diagnostics.Stopwatch.StartNew();
