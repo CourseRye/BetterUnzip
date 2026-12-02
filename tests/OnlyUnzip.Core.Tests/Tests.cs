@@ -577,7 +577,7 @@ public sealed class Tests
         Directory.CreateDirectory(Out("n/tree/sub"));
         await MakeArchive(Out("n/tree/a.zip"), new[] { Out("n/src/x.txt") }, type: "zip");
         await MakeArchive(Out("n/tree/sub/b.7z"), new[] { Out("n/src/x.txt") });
-        File.Move(Out("n/tree/sub/b.7z"), Out("n/tree/sub/改过名.dat"));
+        File.Move(Out("n/tree/sub/b.7z"), Out("n/tree/sub/改过名.abc"));
         await MakeArchive(Out("n/tree/sub/doc.zip"), new[] { Out("n/src/x.txt") }, type: "zip");
         File.Move(Out("n/tree/sub/doc.zip"), Out("n/tree/sub/doc.docx"));
         await MakeArchive(Out("n/tree/v.7z"), new[] { Out("n/src/x.txt") }, volumeSize: "1k");
@@ -598,7 +598,7 @@ public sealed class Tests
                 .Select(p => Path.GetRelativePath(dest, p)).OrderBy(p => p, StringComparer.Ordinal).ToList();
             var found = moved.Select(p => Path.GetRelativePath(dest, p)).OrderBy(p => p, StringComparer.Ordinal).ToList();
             Eq(string.Join(" | ", scanned), string.Join(" | ", found), layout + " 认出的压缩包");
-            True(found.Any(f => f.EndsWith("改过名.dat")) && !found.Any(f => f.EndsWith(".docx")), string.Join(" | ", found));
+            True(found.Any(f => f.EndsWith("改过名.abc")) && !found.Any(f => f.EndsWith(".docx")), string.Join(" | ", found));
             True(found.All(File.Exists), "移动后的路径应存在");
         }
     }
@@ -793,13 +793,21 @@ public sealed class Tests
         True(r is { IsSuccess: true }, "7z.dll 解压：" + r?.Kind + r?.Detail);
         Directory.Delete(Out("direct"), true);
 
+        // 同一台机器上 7z.exe 的耗时作参照：CI 机器每次快慢不同，看比值才有意义
+        sw.Restart();
+        var viaExe = await _client.ExtractAsync(outer, Constants.FakePassword, Out("exe"), Array.Empty<string>(), null, null, CancellationToken.None);
+        var exeMs = sw.ElapsedMilliseconds;
+        True(viaExe.IsSuccess, "7z.exe 解压：" + viaExe.Kind);
+        Directory.Delete(Out("exe"), true);
+
         var env = MakeEnv(s => { s.RunMode = ArchiveMode.Extract; s.ExtractNested = true; });
         sw.Restart();
         var (summary, items) = await Run(env, outer);
         var fullMs = sw.ElapsedMilliseconds;
         True(items.Count >= 2 && items.All(i => i.Result.IsSuccess),
             "应解压外层和内层：" + string.Join(",", items.Select(i => i.Result.Text)));
-        Console.WriteLine($"PERF {count} 个小文件：7z.dll 直接解压 {directMs} ms；完整流程（含整理、递归、回收站）{fullMs} ms，共 {summary.Total} 个压缩包");
+        Console.WriteLine($"PERF {count} 个小文件：7z.exe 参照 {exeMs} ms；7z.dll 直接解压 {directMs} ms；" +
+                          $"完整流程（含整理、递归、回收站）{fullMs} ms，比直接解压多 {fullMs - directMs} ms，共 {summary.Total} 个压缩包");
     }
 
     public async Task T_Volumes_GroupAndDelete()
