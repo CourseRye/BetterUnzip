@@ -451,6 +451,17 @@ public sealed class Tests
         var list = Wrong("cache", 300).Append("cachePW").ToList();
         foreach (var path in new[] { he, plain })
         {
+            using (var fs = File.OpenRead(path))
+            {
+                var probe = SevenZipKeyProbe.TryRead(fs);
+                Console.WriteLine($"INFO {Path.GetFileName(path)} 预检参数：{(probe is null ? "读不出" : $"轮数 {probe.Cycles}，盐 {probe.Salt.Length} 字节")}");
+                if (probe is not null)
+                {
+                    var t0 = System.Diagnostics.Stopwatch.StartNew();
+                    var keys = Wrong("d", 8).Select(w => SevenZipKeyCache.Derive(w, probe.Cycles, probe.Salt)).ToList();
+                    Console.WriteLine($"INFO 单线程算一个密钥 {t0.ElapsedMilliseconds / 8.0:0.0} ms；通过预检 {keys.Count(probe.MayMatch)} / 8");
+                }
+            }
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var first = await Find(path, list, native: true);
             var firstMs = sw.ElapsedMilliseconds;
@@ -569,6 +580,7 @@ public sealed class Tests
         if (!OperatingSystem.IsWindows()) return;
         var data = new byte[30_000_000];
         new Random(4).NextBytes(data);
+        Directory.CreateDirectory(Out("src"));
         File.WriteAllBytes(Out("src/huge.bin"), data);
         var path = await MakeArchive(Out("huge.7z"), new[] { Out("src/huge.bin") }, level: 1);
         // 解到一部分时按停止
