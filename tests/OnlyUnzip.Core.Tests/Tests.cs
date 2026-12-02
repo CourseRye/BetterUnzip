@@ -705,6 +705,42 @@ public sealed class Tests
         Eq(items.Count, summary.Success);
     }
 
+    /// <summary>
+    /// 性能基线：一个装着大量小文件、里面还套着一个压缩包的 zip。
+    /// 分别测 7z.dll 直接解压的耗时，和完整流程（解压、整理、递归解压、移到回收站）的耗时。
+    /// </summary>
+    public async Task T_Perf_ManySmallFiles()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const int count = 10_000;
+        var src = Out("many");
+        for (var i = 0; i < count; i++)
+        {
+            var path = Path.Combine(src, "d" + i % 50, $"f{i}.txt");
+            if (i < 50) Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, "small file " + i);
+        }
+        await MakeArchive(Out("inner.zip"), new[] { Path.Combine(src, "d0") }, type: "zip", level: 1);
+        File.Move(Out("inner.zip"), Path.Combine(src, "inner.zip"));
+        var outer = await MakeArchive(Out("many.zip"), new[] { src }, type: "zip", level: 1);
+        Directory.Delete(src, true);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var r = await SevenZipNative.ExtractAsync(_sevenZip, new[] { outer }, Constants.FakePassword, Out("direct"),
+            Array.Empty<string>(), null, null, CancellationToken.None);
+        var directMs = sw.ElapsedMilliseconds;
+        True(r is { IsSuccess: true }, "7z.dll 解压：" + r?.Kind + r?.Detail);
+        Directory.Delete(Out("direct"), true);
+
+        var env = MakeEnv(s => { s.RunMode = ArchiveMode.Extract; s.ExtractNested = true; });
+        sw.Restart();
+        var (summary, items) = await Run(env, outer);
+        var fullMs = sw.ElapsedMilliseconds;
+        True(items.Count >= 2 && items.All(i => i.Result.IsSuccess),
+            "应解压外层和内层：" + string.Join(",", items.Select(i => i.Result.Text)));
+        Console.WriteLine($"PERF {count} 个小文件：7z.dll 直接解压 {directMs} ms；完整流程（含整理、递归、回收站）{fullMs} ms，共 {summary.Total} 个压缩包");
+    }
+
     public async Task T_Volumes_GroupAndDelete()
     {
         var big = WriteFile("src/big.bin", new string('z', 10));
