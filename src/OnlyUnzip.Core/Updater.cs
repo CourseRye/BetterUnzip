@@ -4,8 +4,27 @@ using System.Text.Json;
 
 namespace OnlyUnzip.Core;
 
-/// <summary>GitHub 上可用的新版本。</summary>
-public sealed record UpdateInfo(Version Version, string DownloadUrl, string PageUrl, long Size, string? Sha256);
+/// <summary>发布里的一个文件。</summary>
+public sealed record PackageAsset(string Url, long Size, string? Sha256);
+
+/// <summary>GitHub 上可用的新版本。DownloadUrl 等是完整发布包。</summary>
+public sealed record UpdateInfo(Version Version, string DownloadUrl, string PageUrl, long Size, string? Sha256)
+{
+    /// <summary>只含这一版改动文件的小包；没有时为 null。</summary>
+    public PackageAsset? Patch { get; init; }
+
+    /// <summary>这一版全部文件的清单，用来判断小包够不够用。</summary>
+    public string? ManifestUrl { get; init; }
+
+    public bool IsPatch => Patch is not null && DownloadUrl == Patch.Url;
+}
+
+/// <summary>发布包的文件清单：每个文件的 SHA-256，以及小包里有哪些文件。</summary>
+public sealed class UpdateManifest
+{
+    public Dictionary<string, string> Files { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> Patch { get; } = new(StringComparer.OrdinalIgnoreCase);
+}
 
 /// <summary>
 /// 一键更新：查 GitHub 最新发布，下载压缩包，把新文件换进程序文件夹。
@@ -16,6 +35,8 @@ public static class Updater
 {
     public const string Repo = "CourseRye/BetterUnzip";
     public const string AssetName = "BetterUnzip-win-x64.zip";
+    public const string PatchAssetName = "BetterUnzip-win-x64-patch.zip";
+    public const string ManifestAssetName = "BetterUnzip-win-x64-files.json";
     public const string ReleasesPage = "https://github.com/" + Repo + "/releases/latest";
     public const string OldSuffix = ".old-update";
     private const string StagingName = ".update";
@@ -43,20 +64,88 @@ public static class Updater
         var version = ParseVersion(root.TryGetProperty("tag_name", out var tag) ? tag.GetString() : null);
         if (version is null || version <= Normalize(current)) return null;
         if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array) return null;
+        PackageAsset? full = null, patch = null;
+        string? manifest = null;
         foreach (var asset in assets.EnumerateArray())
         {
-            if (!string.Equals(asset.GetProperty("name").GetString(), AssetName, StringComparison.OrdinalIgnoreCase)) continue;
-            var url = asset.GetProperty("browser_download_url").GetString();
-            if (string.IsNullOrEmpty(url)) return null;
+            var name = asset.TryGetProperty("name", out var nm) ? nm.GetString() : null;
+            var url = asset.TryGetProperty("browser_download_url", out var u) ? u.GetString() : null;
+            if (string.IsNullOrEmpty(url)) continue;
             var size = asset.TryGetProperty("size", out var s) && s.TryGetInt64(out var n) ? n : 0;
             string? sha = null;
             if (asset.TryGetProperty("digest", out var d) && d.GetString() is { } digest &&
                 digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
                 sha = digest["sha256:".Length..].ToLowerInvariant();
-            var page = root.TryGetProperty("html_url", out var h) ? h.GetString() ?? ReleasesPage : ReleasesPage;
-            return new UpdateInfo(version, url, page, size, sha);
+            if (string.Equals(name, AssetName, StringComparison.OrdinalIgnoreCase)) full = new PackageAsset(url, size, sha);
+            else if (string.Equals(name, PatchAssetName, StringComparison.OrdinalIgnoreCase)) patch = new PackageAsset(url, size, sha);
+            else if (string.Equals(name, ManifestAssetName, StringComparison.OrdinalIgnoreCase)) manifest = url;
         }
-        return null;
+        if (full is null) return null;
+        var page = root.TryGetProperty("html_url", out var h) ? h.GetString() ?? ReleasesPage : ReleasesPage;
+        return new UpdateInfo(version, full.Url, page, full.Size, full.Sha256)
+        {
+            Patch = manifest is null ? null : patch,
+            ManifestUrl = patch is null ? null : manifest,
+        };
+    }
+
+    /// <summary>解析文件清单：{"files": {"相对路径": "sha256"}, "patch": ["相对路径", ...]}。</summary>
+    public static UpdateManifest? ParseManifest(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var m = new UpdateManifest();
+            if (!doc.RootElement.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Object) return null;
+            foreach (var f in files.EnumerateObject())
+                if (f.Value.GetString() is { } sha) m.Files[RelPath(f.Name)] = sha.ToLowerInvariant();
+            if (doc.RootElement.TryGetProperty("patch", out var patch) && patch.ValueKind == JsonValueKind.Array)
+                foreach (var p in patch.EnumerateArray())
+                    if (p.GetString() is { } rel) m.Patch.Add(RelPath(rel));
+            return m.Files.Count == 0 ? null : m;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string RelPath(string rel) => rel.Replace('\\', '/');
+
+    /// <summary>
+    /// 小包够不够用：小包以外的每个文件，本机都已经是新版的样子（通常只有运行库没变时成立）。
+    /// 只要有一个对不上，就下载完整包。
+    /// </summary>
+    public static bool PatchCovers(UpdateManifest manifest, string appDir)
+    {
+        foreach (var (rel, sha) in manifest.Files)
+        {
+            if (manifest.Patch.Contains(rel) || IsDataPath(rel)) continue;
+            var path = Path.Combine(appDir, rel.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(path)) return false;
+            using var stream = File.OpenRead(path);
+            if (Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant() != sha) return false;
+        }
+        return true;
+    }
+
+    /// <summary>决定下载哪个包：小包够用就下小包，其他任何情况都下完整包。</summary>
+    public static async Task<UpdateInfo> ChooseDownloadAsync(HttpClient http, UpdateInfo info, string appDir, CancellationToken ct)
+    {
+        if (info.Patch is not { } patch || info.ManifestUrl is null) return info;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            var json = await http.GetStringAsync(info.ManifestUrl, timeout.Token).ConfigureAwait(false);
+            if (ParseManifest(json) is not { } manifest) return info;
+            if (!await Task.Run(() => PatchCovers(manifest, appDir), ct).ConfigureAwait(false)) return info;
+            return info with { DownloadUrl = patch.Url, Size = patch.Size, Sha256 = patch.Sha256 };
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or UnauthorizedAccessException)
+        {
+            return info;
+        }
     }
 
     public static HttpClient CreateHttpClient()

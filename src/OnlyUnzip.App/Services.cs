@@ -24,6 +24,8 @@ public static class Services
         Passwords = new PasswordStore(Paths.PasswordFile, Paths.BackupDir);
         History = new HistoryStore(Paths.HistoryDir);
         SevenZip = PickNewestSevenZip();
+        // 算过的 7z 密钥存在 data 文件夹，下次直接用
+        SevenZipKeyCache.Shared.UseFile(Path.Combine(Paths.DataDir, "7z-keys.txt"));
         Engine = new TaskEngine(Settings, Passwords, History, _ => SevenZip);
         // 处理中的意外错误：记日志，并在界面上简短提示一次
         Engine.Error += e => Report(e, "处理出错，已记入日志");

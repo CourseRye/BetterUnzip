@@ -411,6 +411,175 @@ public sealed class Tests
         }
     }
 
+    // ---------- 7z 密钥缓存 ----------
+
+    private static List<string> Wrong(string prefix, int n) =>
+        Enumerable.Range(0, n).Select(i => $"{prefix}-{Guid.NewGuid():N}-{i}").ToList();
+
+    public async Task T_7zKey_FilterNeverDropsRightPassword()
+    {
+        var small = WriteFile("src/small.txt", "small");
+        var big = WriteFile("src/big.txt", new string('b', 200_000));
+        var cases = new (string Name, string Path, string Password)[]
+        {
+            ("文件名加密 LZMA2", await MakeArchive(Out("k1.7z"), new[] { small, big }, "kpw1", encryptHeaders: true), "kpw1"),
+            ("文件名不加密 LZMA2", await MakeArchive(Out("k2.7z"), new[] { small, big }, "kpw2"), "kpw2"),
+            ("文件名不加密 LZMA", await MakeArchive(Out("k3.7z"), new[] { small, big }, "密码 3", extra: new[] { "-m0=LZMA" }), "密码 3"),
+            ("头部不压缩", await MakeArchive(Out("k4.7z"), new[] { small, big }, "kpw4", extra: new[] { "-mhc=off" }), "kpw4"),
+            ("文件名加密 LZMA", await MakeArchive(Out("k5.7z"), new[] { small, big }, "kpw5", encryptHeaders: true, extra: new[] { "-m0=LZMA" }), "kpw5"),
+        };
+        foreach (var (name, path, password) in cases)
+        {
+            using var s = File.OpenRead(path);
+            var probe = SevenZipKeyProbe.TryRead(s);
+            True(probe is not null, name + " 应能读出加密参数");
+            True(probe!.MayMatch(SevenZipKeyCache.Derive(password, probe.Cycles, probe.Salt)), name + " 正确密码必须通过预检");
+            var passed = Wrong("w", 300).Count(w => probe.MayMatch(SevenZipKeyCache.Derive(w, probe.Cycles, probe.Salt)));
+            Console.WriteLine($"INFO {name}：300 个错误密码有 {passed} 个通过预检");
+            True(passed <= 12, $"{name} 预检应排除绝大多数错误密码，实际通过 {passed} 个");
+        }
+        using (var plain = File.OpenRead(await MakeArchive(Out("none.7z"), new[] { small })))
+            True(SevenZipKeyProbe.TryRead(plain) is null, "没加密的 7z 不需要预检");
+    }
+
+    public async Task T_7zKey_CacheMakesRepeatFast()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var file = WriteFile("src/c.txt", new string('c', 50_000));
+        var he = await MakeArchive(Out("cache-he.7z"), new[] { file }, "cachePW", encryptHeaders: true);
+        var plain = await MakeArchive(Out("cache-plain.7z"), new[] { file }, "cachePW");
+        var list = Wrong("cache", 300).Append("cachePW").ToList();
+        foreach (var path in new[] { he, plain })
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var first = await Find(path, list, native: true);
+            var firstMs = sw.ElapsedMilliseconds;
+            sw.Restart();
+            var again = await Find(path, list, native: true);
+            var againMs = sw.ElapsedMilliseconds;
+            Eq("cachePW", first.Password, "第一次");
+            Eq("cachePW", again.Password, "第二次");
+            Console.WriteLine($"PERF 7z {Path.GetFileName(path)}，301 个密码：首次 {firstMs} ms，密钥已缓存 {againMs} ms，" +
+                              $"快 {(againMs == 0 ? firstMs : firstMs / (double)againMs):0.0} 倍");
+            True(againMs * 5 < firstMs || againMs < 300, $"缓存后应明显更快：首次 {firstMs} ms，再次 {againMs} ms");
+        }
+        // 换一个同样设置的新压缩包，同一批密码仍然命中缓存
+        var other = await MakeArchive(Out("cache-other.7z"), new[] { file }, "cachePW", encryptHeaders: true);
+        var t = System.Diagnostics.Stopwatch.StartNew();
+        Eq("cachePW", (await Find(other, list, native: true)).Password, "另一个压缩包");
+        Console.WriteLine($"PERF 7z 另一个压缩包用同一批密码：{t.ElapsedMilliseconds} ms");
+    }
+
+    // ---------- 分卷与解压走 7z.dll ----------
+
+    public async Task T_Native_Volumes()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var big = WriteFile("src/vol.bin", "");
+        var bytes = new byte[400_000];
+        new Random(3).NextBytes(bytes);
+        File.WriteAllBytes(big, bytes);
+        var sets = new List<(string Name, string[] Files, string Password)>();
+        await MakeArchive(Out("v7.7z"), new[] { big }, "v7pw", volumeSize: "100k");
+        sets.Add(("7z 分卷", Directory.GetFiles(_work, "v7.7z.*").OrderBy(f => f).ToArray(), "v7pw"));
+        await MakeArchive(Out("v7he.7z"), new[] { big }, "v7he", encryptHeaders: true, volumeSize: "100k");
+        sets.Add(("7z 分卷文件名加密", Directory.GetFiles(_work, "v7he.7z.*").OrderBy(f => f).ToArray(), "v7he"));
+        await MakeArchive(Out("vz.zip"), new[] { big }, "vzpw", type: "zip", volumeSize: "100k", extra: new[] { "-mem=AES256" });
+        sets.Add(("zip 分卷", Directory.GetFiles(_work, "vz.zip.*").OrderBy(f => f).ToArray(), "vzpw"));
+        var candidates = Wrong("v", 200);
+        foreach (var (name, files, password) in sets)
+        {
+            True(files.Length >= 3, name + " 应有多个分卷");
+            var list = candidates.Append(password).ToList();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var r = await SevenZipNative.FindPasswordAsync(_sevenZip, files, list,
+                new ArchiveProcessor(_client, new AppSettings(), new Sink()).SearchAsync, new Sink(), CancellationToken.None);
+            var dllMs = sw.ElapsedMilliseconds;
+            True(r is not null, name + " 应在进程内处理");
+            Eq(password, r!.Password, name + " 密码");
+            sw.Restart();
+            var viaExe = await Find(files[0], list, native: false);
+            var exeMs = sw.ElapsedMilliseconds;
+            Eq(password, viaExe.Password, name + " 7z.exe 结果");
+            Console.WriteLine($"PERF {name}，201 个密码：7z.exe {exeMs} ms，7z.dll {dllMs} ms，快 {(dllMs == 0 ? exeMs : exeMs / (double)dllMs):0.0} 倍");
+
+            var outDir = Out("x-" + name);
+            var ex = await SevenZipNative.ExtractAsync(_sevenZip, files, password, outDir, Array.Empty<string>(), null, null, CancellationToken.None);
+            True(ex is { IsSuccess: true }, name + " 应在进程内解压成功：" + ex?.Kind + ex?.Detail);
+            True(File.ReadAllBytes(Path.Combine(outDir, "vol.bin")).AsSpan().SequenceEqual(bytes), name + " 解出的内容应一致");
+        }
+    }
+
+    /// <summary>同一个压缩包，7z.dll 和 7z.exe 解出的文件应完全一样。</summary>
+    public async Task T_Native_ExtractMatchesExe()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        WriteFile("tree/a.txt", "a");
+        WriteFile("tree/子目录/中文 文件.txt", "中文内容");
+        WriteFile("tree/子目录/深/b.url", "[InternetShortcut]");
+        WriteFile("tree/子目录/深/c.bin", new string('x', 300_000));
+        Directory.CreateDirectory(Out("tree/空目录"));
+        var tree = Out("tree");
+        var cases = new (string Name, string Path, string Password, string[] Rules)[]
+        {
+            ("7z 文件名加密", await MakeArchive(Out("e1.7z"), new[] { tree }, "e1", encryptHeaders: true), "e1", Array.Empty<string>()),
+            ("zip AES", await MakeArchive(Out("e2.zip"), new[] { tree }, "e2", type: "zip", extra: new[] { "-mem=AES256" }), "e2", Array.Empty<string>()),
+            ("zip 无密码 + 过滤", await MakeArchive(Out("e3.zip"), new[] { tree }, type: "zip"), Constants.FakePassword, new[] { "*.url", "深" }),
+            ("7z 过滤", await MakeArchive(Out("e4.7z"), new[] { tree }, "e4"), "e4", new[] { "*.URL" }),
+        };
+        foreach (var (name, path, password, rules) in cases)
+        {
+            var viaDll = Out("dll-" + name);
+            var viaExe = Out("exe-" + name);
+            var r1 = await SevenZipNative.ExtractAsync(_sevenZip, new[] { path }, password, viaDll, rules, null, null, CancellationToken.None);
+            var r2 = await _client.ExtractAsync(path, password, viaExe, rules, null, null, CancellationToken.None);
+            True(r1 is { IsSuccess: true }, name + " 7z.dll：" + r1?.Kind + r1?.Detail);
+            True(r2.IsSuccess, name + " 7z.exe：" + r2.Kind + r2.Detail);
+            Eq(Listing(viaExe), Listing(viaDll), name + " 文件和内容");
+        }
+
+        // 错误密码：报告为密码错误
+        var bad = await SevenZipNative.ExtractAsync(_sevenZip, new[] { cases[1].Path }, "wrong", Out("bad"), Array.Empty<string>(), null, null, CancellationToken.None);
+        Eq(ResultKind.WrongPassword, bad?.Kind, "错误密码");
+    }
+
+    private static string Listing(string root)
+    {
+        if (!Directory.Exists(root)) return "(无)";
+        var lines = Directory.EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories)
+            .Select(p => Path.GetRelativePath(root, p).Replace('\\', '/') +
+                         (File.Exists(p) ? " " + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(p)))[..12] : "/"))
+            .OrderBy(l => l, StringComparer.Ordinal);
+        return string.Join("\n", lines);
+    }
+
+    public void T_Native_SafePaths()
+    {
+        string J(string p) => string.Join("|", SevenZipNative.SafePathParts(p));
+        Eq("a|b", J("../../a/b"), "去掉 ..");
+        Eq("x|y", J("/x/./y"), "去掉开头的斜杠和 .");
+        Eq("C_|Windows|z", J("C:\\Windows\\z"), "去掉盘符");
+        Eq("a_b", J("a:b"), "替换冒号");
+        Eq("_CON.txt", J("CON.txt"), "保留名");
+        Eq("name", J("name. "), "去掉结尾的点和空格");
+    }
+
+    public async Task T_Native_ExtractStop()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var data = new byte[30_000_000];
+        new Random(4).NextBytes(data);
+        File.WriteAllBytes(Out("src/huge.bin"), data);
+        var path = await MakeArchive(Out("huge.7z"), new[] { Out("src/huge.bin") }, level: 1);
+        // 解到一部分时按停止
+        using var cts = new CancellationTokenSource();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var r = await SevenZipNative.ExtractAsync(_sevenZip, new[] { path }, Constants.FakePassword, Out("huge-out"),
+            Array.Empty<string>(), null, p => { if (p >= 1) cts.Cancel(); }, cts.Token);
+        Eq(ResultKind.UserStopped, r?.Kind, "停止");
+        True(sw.ElapsedMilliseconds < 5000, $"停止应很快生效，实际 {sw.ElapsedMilliseconds} ms");
+    }
+
     // ---------- 整理方式 ----------
 
     private void NoTempLeft() =>
@@ -810,6 +979,43 @@ public sealed class Tests
         True(Updater.ParseRelease(ReleaseJson("v0.5.0", asset: "x.zip"), current) is null, "没有发布包时不提示");
         True(Updater.ParseRelease(ReleaseJson("nightly"), current) is null, "不是版本号时不提示");
         Eq(new Version(0, 10, 0), Updater.ParseRelease(ReleaseJson("v0.10.0"), new Version(0, 9, 1))!.Version, "按数字比较");
+    }
+
+    public void T_Update_ParsePatch()
+    {
+        const string json = """
+            {"tag_name":"v9.0.0","html_url":"https://p","assets":[
+              {"name":"BetterUnzip-win-x64.zip","browser_download_url":"https://full","size":100,"digest":"sha256:AA"},
+              {"name":"BetterUnzip-win-x64-patch.zip","browser_download_url":"https://patch","size":5,"digest":"sha256:BB"},
+              {"name":"BetterUnzip-win-x64-files.json","browser_download_url":"https://files","size":9}]}
+            """;
+        var info = Updater.ParseRelease(json, new Version(1, 0, 0))!;
+        Eq("https://full", info.DownloadUrl, "默认是完整包");
+        Eq("https://patch", info.Patch?.Url, "小包");
+        Eq("bb", info.Patch?.Sha256, "小包校验");
+        Eq("https://files", info.ManifestUrl, "清单");
+        True(!info.IsPatch, "还没选小包");
+        var noManifest = Updater.ParseRelease(json.Replace("BetterUnzip-win-x64-files.json", "other.json"), new Version(1, 0, 0))!;
+        True(noManifest.Patch is null, "没有清单时不用小包");
+    }
+
+    public void T_Update_PatchOnlyWhenItCovers()
+    {
+        var app = MakeInstalledApp();
+        string Sha(string text) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+        string Manifest(string aDll) => $$"""
+            {"files":{"BetterUnzip.exe":"{{Sha("new exe")}}","a.dll":"{{Sha(aDll)}}","7-Zip/7z.dll":"{{Sha("old 7z")}}",
+                      "data/x.json":"{{Sha("whatever")}}"},
+             "patch":["BetterUnzip.exe"]}
+            """;
+        var same = Updater.ParseManifest(Manifest("old a"))!;
+        True(Updater.PatchCovers(same, app), "只有小包里的文件变了：用小包");
+        var changed = Updater.ParseManifest(Manifest("new a"))!;
+        True(!Updater.PatchCovers(changed, app), "运行库也变了：用完整包");
+        File.Delete(Path.Combine(app, "7-Zip", "7z.dll"));
+        True(!Updater.PatchCovers(same, app), "本机少了文件：用完整包");
+        True(Updater.ParseManifest("{}") is null, "空清单");
+        True(Updater.ParseManifest("not json") is null, "坏清单");
     }
 
     public void T_Update_VerifyRejectsBrokenDownload()

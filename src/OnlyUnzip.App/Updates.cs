@@ -64,9 +64,11 @@ public static class Updates
         }
     }
 
-    private static async Task DownloadAsync(UpdateInfo info)
+    private static async Task DownloadAsync(UpdateInfo release)
     {
-        var zip = Path.Combine(Path.GetTempPath(), $"BetterUnzip-{info.Version}.zip");
+        // 运行库没变时只下载改动的文件，通常不到 2 MB；否则下载完整包
+        var info = await Updater.ChooseDownloadAsync(Http, release, AppDir, CancellationToken.None);
+        var zip = Path.Combine(Path.GetTempPath(), $"BetterUnzip-{info.Version}{(info.IsPatch ? "-patch" : "")}.zip");
         // 上次已经下好但没来得及安装：校验通过就直接用
         if (!File.Exists(zip) || !await Task.Run(() => IsValid(zip, info)))
         {

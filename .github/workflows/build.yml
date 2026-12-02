@@ -213,14 +213,29 @@ jobs:
           '{"Layout":"Flatten"}' | Set-Content -Encoding utf8 "$old/data/settings.json"
           '[{"Password":"keep-me","UseCount":3}]' | Set-Content -Encoding utf8 "$old/data/passwords.json"
 
-          # 新版本 = 同一份程序 + 一个标记文件
+          # 新版本 = 同一份程序 + 一个标记文件；运行库没变，应只下载小包
           Copy-Item -Recurse $src "$root/pkg"
           "updated" | Set-Content "$root/pkg/update-marker.txt"
           Compress-Archive -Path "$root/pkg/*" -DestinationPath "$root/pkg.zip"
           $size = (Get-Item "$root/pkg.zip").Length
           $sha = (Get-FileHash "$root/pkg.zip" -Algorithm SHA256).Hash.ToLower()
+          $pd = (Resolve-Path "$root/pkg").Path
+          $files = [ordered]@{}
+          foreach ($f in Get-ChildItem $pd -Recurse -File) { $files[$f.FullName.Substring($pd.Length + 1).Replace('\', '/')] = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower() }
+          $patchFiles = @('BetterUnzip.exe', 'update-marker.txt')
+          New-Item -ItemType Directory -Force -Path "$root/patch" | Out-Null
+          foreach ($rel in $patchFiles) { Copy-Item "$pd/$rel" "$root/patch/$rel" }
+          Compress-Archive -Path "$root/patch/*" -DestinationPath "$root/patch.zip"
+          $psize = (Get-Item "$root/patch.zip").Length
+          $psha = (Get-FileHash "$root/patch.zip" -Algorithm SHA256).Hash.ToLower()
+          [ordered]@{ files = $files; patch = $patchFiles } | ConvertTo-Json -Depth 3 -Compress | Set-Content -Encoding utf8NoBOM "$root/files.json"
+          "完整包 {0:N1} MB，小包 {1:N2} MB" -f ($size/1MB), ($psize/1MB)
           $port = 18765
-          $json = '{"tag_name":"v99.0.0","prerelease":false,"html_url":"http://localhost:' + $port + '/","assets":[{"name":"BetterUnzip-win-x64.zip","browser_download_url":"http://localhost:' + $port + '/pkg.zip","size":' + $size + ',"digest":"sha256:' + $sha + '"}]}'
+          $base = "http://localhost:$port"
+          $json = '{"tag_name":"v99.0.0","prerelease":false,"html_url":"' + $base + '/","assets":[' +
+            '{"name":"BetterUnzip-win-x64.zip","browser_download_url":"' + $base + '/pkg.zip","size":' + $size + ',"digest":"sha256:' + $sha + '"},' +
+            '{"name":"BetterUnzip-win-x64-patch.zip","browser_download_url":"' + $base + '/patch.zip","size":' + $psize + ',"digest":"sha256:' + $psha + '"},' +
+            '{"name":"BetterUnzip-win-x64-files.json","browser_download_url":"' + $base + '/files.json","size":1}]}'
           $json | Set-Content -Encoding utf8 "$root/latest.json"
 
           $server = Start-Job -ArgumentList $root, $port -ScriptBlock {
@@ -228,7 +243,9 @@ jobs:
             $l = [Net.HttpListener]::new(); $l.Prefixes.Add("http://localhost:$port/"); $l.Start()
             while ($true) {
               $c = $l.GetContext()
-              $file = if ($c.Request.Url.AbsolutePath -eq "/pkg.zip") { "$root/pkg.zip" } else { "$root/latest.json" }
+              $path = $c.Request.Url.AbsolutePath
+              "请求 $path"
+              $file = switch ($path) { "/pkg.zip" { "$root/pkg.zip" } "/patch.zip" { "$root/patch.zip" } "/files.json" { "$root/files.json" } default { "$root/latest.json" } }
               $bytes = [IO.File]::ReadAllBytes($file)
               $c.Response.ContentLength64 = $bytes.Length
               $c.Response.OutputStream.Write($bytes, 0, $bytes.Length)
@@ -244,12 +261,15 @@ jobs:
           if ($p.HasExited) { throw "程序启动后立即退出" }
 
           # 等后台下载完成（文件大小到位后再留几秒做校验）
-          $zip = Join-Path ([IO.Path]::GetTempPath()) "BetterUnzip-99.0.0.zip"
+          $zip = Join-Path ([IO.Path]::GetTempPath()) "BetterUnzip-99.0.0-patch.zip"
           $sw.Restart()
-          while ($sw.ElapsedMilliseconds -lt 60000 -and -not ((Test-Path $zip) -and (Get-Item $zip).Length -eq $size)) { Start-Sleep -Milliseconds 300 }
-          if (-not (Test-Path $zip)) { Receive-Job $server; throw "没有在后台下载新版本" }
-          "后台下载完成，用时 $($sw.ElapsedMilliseconds) ms"
+          while ($sw.ElapsedMilliseconds -lt 60000 -and -not ((Test-Path $zip) -and (Get-Item $zip).Length -eq $psize)) { Start-Sleep -Milliseconds 300 }
+          if (-not (Test-Path $zip)) { Receive-Job $server; Get-ChildItem ([IO.Path]::GetTempPath()) -Filter "BetterUnzip-*"; throw "没有在后台下载小包" }
+          "后台下载小包完成，用时 $($sw.ElapsedMilliseconds) ms"
           Start-Sleep -Seconds 3
+          $requests = Receive-Job $server -Keep
+          $requests
+          if ($requests -contains "请求 /pkg.zip") { throw "运行库没变，不应下载完整包" }
           if (Test-Path "$old/update-marker.txt") { throw "不应在关闭前替换文件" }
 
           # 像用户一样关闭窗口
@@ -287,6 +307,35 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path artifacts/BetterUnzip/* -DestinationPath artifacts/BetterUnzip-win-x64.zip
 
+      # 增量更新：清单列出每个文件的 SHA-256；小包只放和上一版不同的文件，加上本程序自己的文件。
+      # 客户端发现小包以外的文件都和清单一致（运行库没变）时只下小包，否则下完整包。
+      - name: 增量更新包
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $d = (Resolve-Path artifacts/BetterUnzip).Path
+          $files = [ordered]@{}
+          foreach ($f in Get-ChildItem $d -Recurse -File | Sort-Object FullName) {
+            $files[$f.FullName.Substring($d.Length + 1).Replace('\', '/')] = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+          }
+          $prev = @{}
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern BetterUnzip-win-x64-files.json --dir prev 2>$null
+          if (Test-Path prev/BetterUnzip-win-x64-files.json) {
+            (Get-Content -Raw prev/BetterUnzip-win-x64-files.json | ConvertFrom-Json).files.PSObject.Properties | ForEach-Object { $prev[$_.Name] = $_.Value }
+          }
+          "上一版清单：$($prev.Count) 个文件"
+          $own = { param($rel) $rel -match '^(BetterUnzip|OnlyUnzip)\.' -or $rel -like '*.pri' -or $rel -like '*.xbf' -or $rel -like '7-Zip/*' -or $rel -like 'Assets/*' }
+          $patch = @($files.Keys | Where-Object { (& $own $_) -or ($prev.Count -gt 0 -and $prev[$_] -ne $files[$_]) })
+          if ($patch -notcontains 'BetterUnzip.exe') { $patch += 'BetterUnzip.exe' }
+          Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::Open("$pwd/artifacts/BetterUnzip-win-x64-patch.zip", 'Create')
+          foreach ($rel in $patch) { [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $d $rel), $rel, 'Optimal') | Out-Null }
+          $zip.Dispose()
+          [ordered]@{ files = $files; patch = $patch } | ConvertTo-Json -Depth 3 -Compress | Set-Content -Encoding utf8NoBOM artifacts/BetterUnzip-win-x64-files.json
+          "小包 $($patch.Count) 个文件，{0:N2} MB；完整包 {1:N1} MB" -f ((Get-Item artifacts/BetterUnzip-win-x64-patch.zip).Length/1MB), ((Get-Item artifacts/BetterUnzip-win-x64.zip).Length/1MB)
+          $patch
+
       - uses: actions/upload-artifact@v4
         with:
           name: BetterUnzip-win-x64
@@ -310,7 +359,10 @@ jobs:
           tag_name: v${{ steps.ver.outputs.version }}
           target_commitish: ${{ github.sha }}
           make_latest: true
-          files: artifacts/BetterUnzip-win-x64.zip
+          files: |
+            artifacts/BetterUnzip-win-x64.zip
+            artifacts/BetterUnzip-win-x64-patch.zip
+            artifacts/BetterUnzip-win-x64-files.json
           name: BetterUnzip v${{ steps.ver.outputs.version }}
           body: |
             下载 BetterUnzip-win-x64.zip，解压后直接运行 BetterUnzip.exe，不需要安装，已自带 7-Zip 和运行库。
