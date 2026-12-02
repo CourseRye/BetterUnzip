@@ -599,7 +599,7 @@ public sealed class Tests
             var found = moved.Select(p => Path.GetRelativePath(dest, p)).OrderBy(p => p, StringComparer.Ordinal).ToList();
             Eq(string.Join(" | ", scanned), string.Join(" | ", found), layout + " 认出的压缩包");
             True(found.Any(f => f.EndsWith("改过名.abc")) && !found.Any(f => f.EndsWith(".docx")), string.Join(" | ", found));
-            True(found.All(File.Exists), "移动后的路径应存在");
+            True(moved.All(File.Exists), "移动后的路径应存在");
         }
     }
 
