@@ -23,23 +23,49 @@ public static class ExtractLayout
     /// 整理：去掉一层套一层的空壳文件夹，例如 资料/外层/中间/{x,y} 变成 资料/{x,y}。
     /// 平铺：所有文件放到同一层，子文件夹删除，重名的自动编号。
     /// </summary>
-    public static string Place(string tempDir, string targetDir, string title, ExtractLayoutMode mode)
+    /// <param name="track">临时文件夹里需要跟踪的文件；不为空时，把它们移动后的新路径写进 moved</param>
+    public static string Place(string tempDir, string targetDir, string title, ExtractLayoutMode mode,
+        IReadOnlyCollection<string>? track = null, List<string>? moved = null)
     {
         Directory.CreateDirectory(targetDir);
         var dest = CreateUniqueFolder(targetDir, FileOps.SanitizeFolderName(title));
+        var tracked = track is { Count: > 0 } && moved is not null
+            ? new HashSet<string>(track.Select(Path.GetFullPath), StringComparer.OrdinalIgnoreCase)
+            : null;
         if (mode == ExtractLayoutMode.Flatten)
         {
             foreach (var file in Directory.GetFiles(tempDir, "*", SearchOption.AllDirectories)
                          .OrderBy(f => f, NaturalComparer.Instance))
-                FileOps.MoveInto(file, dest);
+            {
+                var to = FileOps.MoveInto(file, dest);
+                if (tracked?.Contains(Path.GetFullPath(file)) == true) moved!.Add(to);
+            }
             return dest;
         }
 
         var content = FirstMultiItemPath(tempDir);
+        // 每一项移到了哪里，用来推算被跟踪的文件的新位置
+        var map = new List<(string From, string To)>();
         if (File.Exists(content))
-            FileOps.MoveInto(content, dest);
+            map.Add((content, FileOps.MoveInto(content, dest)));
         else
-            MoveChildren(content, dest);
+            map.AddRange(MoveChildren(content, dest));
+        if (tracked is not null)
+        {
+            foreach (var path in tracked)
+            {
+                foreach (var (from, to) in map)
+                {
+                    var full = Path.GetFullPath(from);
+                    if (string.Equals(path, full, StringComparison.OrdinalIgnoreCase))
+                        moved!.Add(to);
+                    else if (path.StartsWith(full + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        moved!.Add(Path.Combine(to, path[(full.Length + 1)..]));
+                    else continue;
+                    break;
+                }
+            }
+        }
         return dest;
     }
 
@@ -50,10 +76,12 @@ public static class ExtractLayout
         return dest;
     }
 
-    private static void MoveChildren(string from, string to)
+    private static List<(string From, string To)> MoveChildren(string from, string to)
     {
         Directory.CreateDirectory(to);
+        var result = new List<(string, string)>();
         foreach (var child in Directory.GetFileSystemEntries(from).OrderBy(c => c, NaturalComparer.Instance))
-            FileOps.MoveInto(child, to);
+            result.Add((child, FileOps.MoveInto(child, to)));
+        return result;
     }
 }

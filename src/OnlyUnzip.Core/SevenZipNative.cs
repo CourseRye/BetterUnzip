@@ -111,14 +111,22 @@ public static class SevenZipNative
             var target = encrypted.OrderBy(e => e.Size ?? long.MaxValue).First().Index;
 
             sink.Step("找密码");
+            // 字典很大时少开几个解码器，避免内存暴涨
+            var limit = MemoryLimitedParallelism(first.DictionarySize(target));
+            using var gate = limit < int.MaxValue ? new SemaphoreSlim(limit) : null;
             // 同一个打开的压缩包不能多线程同时用：每个并行任务取一个，不够再打开新的
-            Task<ArchiveResult> TestWith(string pw, CancellationToken token) => Task.Run(() =>
+            Task<ArchiveResult> TestWith(string pw, CancellationToken token) => Task.Run(async () =>
             {
-                if (!pool.TryTake(out var archive))
-                    archive = NativeArchive.Open(create, format, source, null, null, out _)
-                              ?? throw new InvalidOperationException("压缩包无法再次打开");
-                try { return archive.Test(target, pw, token); }
-                finally { pool.Add(archive); }
+                if (gate is not null) await gate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (!pool.TryTake(out var archive))
+                        archive = NativeArchive.Open(create, format, source, null, null, out _)
+                                  ?? throw new InvalidOperationException("压缩包无法再次打开");
+                    try { return archive.Test(target, pw, token); }
+                    finally { pool.Add(archive); }
+                }
+                finally { gate?.Release(); }
             }, token);
             return keyProbe is not null
                 ? await SearchWithKeysAsync(keyProbe, candidates, TestWith, sink, ct).ConfigureAwait(false)
@@ -196,8 +204,10 @@ public static class SevenZipNative
     /// 在进程内解压到 outputDir。返回 null 表示这个压缩包不适合在进程内处理，调用方应改用 7z.exe；
     /// 这时 outputDir 里不会留下任何东西。
     /// </summary>
+    /// <param name="nestedArchives">不为空时，填入解出的文件中本身是压缩包的那些（解压时顺便判断，不再读一遍文件）</param>
     public static Task<ArchiveResult?> ExtractAsync(string exePath, IReadOnlyList<string> files, string password, string outputDir,
-        IReadOnlyList<string> excludeRules, string? codePage, Action<int>? progress, CancellationToken ct)
+        IReadOnlyList<string> excludeRules, string? codePage, Action<int>? progress, CancellationToken ct,
+        List<string>? nestedArchives = null)
     {
         var create = Load(DllPathFor(exePath));
         var source = new ArchiveSource(files);
@@ -208,7 +218,7 @@ public static class SevenZipNative
             {
                 using var archive = NativeArchive.Open(create, format, source, password, codePage, out _);
                 if (archive is null) return null;
-                return archive.ExtractAll(outputDir, password, excludeRules, progress, ct);
+                return archive.ExtractAll(outputDir, password, excludeRules, progress, ct, nestedArchives);
             }
             catch (Exception e) when (IsInteropFailure(e))
             {
@@ -217,6 +227,42 @@ public static class SevenZipNative
                 return null;
             }
         }, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// 从 7-Zip 的方法说明里读出解码字典大小，例如 "LZMA2:24 7zAES:19" 是 2^24，"v5:32m" 是 32 MB。
+    /// 读不出时返回 null。
+    /// </summary>
+    public static long? ParseDictionarySize(string? method)
+    {
+        if (string.IsNullOrEmpty(method)) return null;
+        long? best = null;
+        void Take(long v) { if (v > 0 && (best is null || v > best)) best = v; }
+        foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(method,
+                     @"(?i)(?<=^|[:\s])(\d+)([kmg])(?=$|[:\s])"))
+        {
+            if (!long.TryParse(m.Groups[1].Value, out var n) || n > 1 << 20) continue;
+            Take(n << (char.ToLowerInvariant(m.Groups[2].Value[0]) switch { 'k' => 10, 'm' => 20, _ => 30 }));
+        }
+        foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(method,
+                     @"(?i)\b(?:LZMA2?:|mem)(\d+)(?=$|[:\s])"))
+        {
+            if (int.TryParse(m.Groups[1].Value, out var n) && n is > 0 and <= 40) Take(1L << n);
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// 并行试密码时，每个任务各自有一个解码器，各占一份字典。字典很大时（例如 1 GB 的 rar5）减少并行数，
+    /// 让所有解码器加起来不超过约 1 GB（内存少的电脑是物理内存的 1/8）。字典大小未知时不限制。
+    /// </summary>
+    public static int MemoryLimitedParallelism(long? dictionarySize)
+    {
+        if (dictionarySize is not { } dict || dict <= 0) return int.MaxValue;
+        var total = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        if (total <= 0) total = 8L << 30;
+        var budget = Math.Min(1L << 30, total / 8);
+        return (int)Math.Clamp(budget / (dict + (16L << 20)), 1, int.MaxValue);
     }
 
     private static bool IsInteropFailure(Exception e) =>
@@ -342,7 +388,8 @@ internal sealed record NativeEntry(uint Index, bool IsFolder, long? Size, bool E
 internal sealed class NativeArchive : IDisposable
 {
     private const int S_OK = HResult.S_OK;
-    private const uint kpidPath = 3, kpidIsDir = 6, kpidSize = 7, kpidAttrib = 9, kpidMTime = 12, kpidEncrypted = 15;
+    private const uint kpidPath = 3, kpidIsDir = 6, kpidSize = 7, kpidAttrib = 9, kpidMTime = 12, kpidEncrypted = 15,
+        kpidDictionarySize = 18, kpidMethod = 22;
     private const int kOK = 0, kUnsupportedMethod = 1, kDataError = 2, kCrcError = 3, kUnavailable = 4,
         kUnexpectedEnd = 5, kDataAfterEnd = 6, kIsNotArc = 7, kHeadersError = 8, kWrongPassword = 9;
 
@@ -439,6 +486,13 @@ internal sealed class NativeArchive : IDisposable
         return list;
     }
 
+    /// <summary>解码这一项需要的字典大小；不知道时返回 null。</summary>
+    public long? DictionarySize(uint index)
+    {
+        if (ReadULong(index, kpidDictionarySize) is { } d and > 0) return (long)d;
+        return SevenZipNative.ParseDictionarySize(ReadString(index, kpidMethod));
+    }
+
     /// <summary>用这个密码测试一个加密文件。与 7z.exe 一致：加密文件解出错就视为密码不对。</summary>
     public ArchiveResult Test(uint index, string password, CancellationToken ct)
     {
@@ -456,8 +510,10 @@ internal sealed class NativeArchive : IDisposable
     /// 路径里的 ..、盘符等会被去掉，不会写到 outputDir 外面。
     /// </summary>
     public ArchiveResult ExtractAll(string outputDir, string password, IReadOnlyList<string> excludeRules,
-        Action<int>? progress, CancellationToken ct)
+        Action<int>? progress, CancellationToken ct, List<string>? nestedArchives = null)
     {
+        // 解压到全新的空文件夹时，磁盘上有什么完全由我们自己写入，重名判断不必再去查磁盘
+        var fresh = !Directory.Exists(outputDir) || !Directory.EnumerateFileSystemEntries(outputDir).Any();
         Directory.CreateDirectory(outputDir);
         Check(_archive.GetNumberOfItems(out var count));
         var exclude = excludeRules.Where(r => !string.IsNullOrWhiteSpace(r)).Select(WildcardRegex).ToList();
@@ -477,7 +533,7 @@ internal sealed class NativeArchive : IDisposable
         }
         if (indices.Count == 0) return ArchiveResult.Success(password);
 
-        var callback = new ExtractToFolderCallback(outputDir, items, password, progress, ct);
+        var callback = new ExtractToFolderCallback(outputDir, items, password, progress, ct, fresh);
         int hr;
         try
         {
@@ -488,6 +544,7 @@ internal sealed class NativeArchive : IDisposable
             callback.CloseCurrent();
         }
         callback.ApplyFolderTimes();
+        nestedArchives?.AddRange(callback.NestedArchives);
         if (ct.IsCancellationRequested || hr == HResult.E_ABORT && callback.IoError is null)
             return ArchiveResult.Fail(ResultKind.UserStopped);
         if (callback.IoError is { } io) return ArchiveResult.Fail(ResultKind.UnknownError, io);
@@ -744,15 +801,24 @@ internal sealed class ExtractToFolderCallback : IArchiveExtractCallback, ICrypto
     private readonly Action<int>? _progress;
     private readonly CancellationToken _ct;
     private readonly List<(string Path, DateTime Time)> _folders = new();
+    private readonly bool _fresh;
+    /// <summary>已经建好的文件夹、已经写出的文件。全新文件夹里重名只会和它们冲突，不用逐个查磁盘。</summary>
+    private readonly HashSet<string> _dirs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _files = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _nested = new();
+    private bool _currentIsArchiveByName;
     private OutStream? _current;
     private string? _currentPath;
     private uint _currentIndex;
     private ulong _total;
     private int _lastPercent = -1;
 
-    public ExtractToFolderCallback(string root, ExtractItem[] items, string password, Action<int>? progress, CancellationToken ct)
+    public ExtractToFolderCallback(string root, ExtractItem[] items, string password, Action<int>? progress, CancellationToken ct,
+        bool fresh = false)
     {
         _root = Path.GetFullPath(root);
+        _fresh = fresh;
+        _dirs.Add(_root);
         _items = items;
         _password = password;
         _progress = progress;
@@ -760,6 +826,9 @@ internal sealed class ExtractToFolderCallback : IArchiveExtractCallback, ICrypto
     }
 
     public (uint Index, int Code)? FirstError { get; private set; }
+
+    /// <summary>解出的文件中，按名字或文件开头判断本身是压缩包的那些，供递归解压使用。</summary>
+    public IReadOnlyList<string> NestedArchives => _nested;
     public string? IoError { get; private set; }
 
     public int SetTotal(ulong total)
@@ -796,13 +865,18 @@ internal sealed class ExtractToFolderCallback : IArchiveExtractCallback, ICrypto
         {
             if (item.IsDir)
             {
-                Directory.CreateDirectory(full);
+                EnsureDirectory(full);
                 if (item.Modified is { } t) _folders.Add((full, t));
                 return HResult.S_OK;
             }
-            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-            full = FreeName(full);
-            _current = new OutStream(full);
+            EnsureDirectory(Path.GetDirectoryName(full)!);
+            if (!_fresh || _files.Contains(full) || _dirs.Contains(full)) full = FreeName(full);
+            _files.Add(full);
+            // 递归解压用：扩展名就是压缩包的直接记下；其余的看写出的头几百字节，docx 这类一律不算
+            var name = Path.GetFileName(full);
+            var excluded = ArchiveNaming.IsExcluded(name);
+            _currentIsArchiveByName = !excluded && ArchiveNaming.IsArchiveByName(name);
+            _current = new OutStream(full, sniff: !excluded && !_currentIsArchiveByName);
             _currentPath = full;
             _currentIndex = index;
             Marshal.WriteIntPtr(outStream, Marshal.GetComInterfaceForObject(_current, typeof(ISequentialOutStream)));
@@ -815,17 +889,26 @@ internal sealed class ExtractToFolderCallback : IArchiveExtractCallback, ICrypto
         }
     }
 
-    /// <summary>与 7z.exe -aou 相同：已有同名文件时改成 名字_1.扩展名。</summary>
-    private static string FreeName(string path)
+    /// <summary>每个文件夹只建一次，并记下它的各级上层，之后同一文件夹里的文件不再调用系统。</summary>
+    private void EnsureDirectory(string dir)
     {
-        if (!File.Exists(path) && !Directory.Exists(path)) return path;
+        if (_dirs.Contains(dir)) return;
+        Directory.CreateDirectory(dir);
+        for (var d = dir; d is not null && d.Length > _root.Length && _dirs.Add(d); d = Path.GetDirectoryName(d)) { }
+    }
+
+    /// <summary>与 7z.exe -aou 相同：已有同名文件时改成 名字_1.扩展名。</summary>
+    private string FreeName(string path)
+    {
+        bool Taken(string p) => _files.Contains(p) || _dirs.Contains(p) || File.Exists(p) || Directory.Exists(p);
+        if (!Taken(path)) return path;
         var dir = Path.GetDirectoryName(path)!;
         var stem = Path.GetFileNameWithoutExtension(path);
         var ext = Path.GetExtension(path);
         for (var i = 1; ; i++)
         {
             var candidate = Path.Combine(dir, $"{stem}_{i}{ext}");
-            if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
+            if (!Taken(candidate)) return candidate;
         }
     }
 
@@ -835,24 +918,15 @@ internal sealed class ExtractToFolderCallback : IArchiveExtractCallback, ICrypto
     {
         var index = _currentIndex;
         var path = _currentPath;
-        CloseCurrent();
-        if (opRes != 0)
-        {
-            FirstError ??= (index, opRes);
-            return HResult.S_OK;
-        }
-        if (path is not null)
+        if (opRes == 0 && _current is { Error: null } current && path is not null)
         {
             var item = _items[index];
-            try
-            {
-                if (item.Modified is { } t) File.SetLastWriteTimeUtc(path, t);
-                // 只保留只读、隐藏、系统三个属性，与 7-Zip 一致
-                if (item.Attributes is { } a && (a & 0x7) != 0)
-                    File.SetAttributes(path, File.GetAttributes(path) | (FileAttributes)(a & 0x7));
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }
+            // 关闭前直接通过已打开的文件设置时间和属性，不用关掉后再打开一次（也少触发一次杀毒扫描）
+            current.Finish(item.Modified, item.Attributes is { } a ? (FileAttributes)(a & 0x7) : 0);
+            if (_currentIsArchiveByName || current.LooksLikeArchive) _nested.Add(path);
         }
+        CloseCurrent();
+        if (opRes != 0) FirstError ??= (index, opRes);
         return HResult.S_OK;
     }
 
@@ -887,15 +961,37 @@ internal sealed class ExtractToFolderCallback : IArchiveExtractCallback, ICrypto
 [ComVisible(true)]
 internal sealed class OutStream : ISequentialOutStream, IDisposable
 {
+    private const int HeadSize = 512;
     private readonly FileStream _fs;
     private readonly byte[] _buffer = new byte[1 << 16];
+    /// <summary>需要判断是不是压缩包时，留下文件开头的字节。</summary>
+    private readonly byte[]? _head;
+    private int _headLength;
 
-    public OutStream(string path)
+    public OutStream(string path, bool sniff = false)
     {
         _fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16);
+        if (sniff) _head = new byte[HeadSize];
     }
 
     public Exception? Error { get; private set; }
+
+    /// <summary>写出的内容开头是压缩包的格式标记。</summary>
+    public bool LooksLikeArchive =>
+        _head is not null && ArchiveSignature.Detect(_head.AsSpan(0, _headLength)) != ArchiveSignature.Format.None;
+
+    /// <summary>写完后设置修改时间和属性（只读、隐藏、系统），失败不影响解压结果。</summary>
+    public void Finish(DateTime? modifiedUtc, FileAttributes extra)
+    {
+        try
+        {
+            _fs.Flush();
+            var handle = _fs.SafeFileHandle;
+            if (modifiedUtc is { } t) File.SetLastWriteTimeUtc(handle, t);
+            if (extra != 0) File.SetAttributes(handle, File.GetAttributes(handle) | extra);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or PlatformNotSupportedException) { }
+    }
 
     public int Write(IntPtr data, uint size, IntPtr processedSize)
     {
@@ -906,6 +1002,12 @@ internal sealed class OutStream : ISequentialOutStream, IDisposable
             {
                 var n = (int)Math.Min(_buffer.Length, size - done);
                 Marshal.Copy(data + done, _buffer, 0, n);
+                if (_head is not null && _headLength < HeadSize)
+                {
+                    var keep = Math.Min(n, HeadSize - _headLength);
+                    Buffer.BlockCopy(_buffer, 0, _head, _headLength, keep);
+                    _headLength += keep;
+                }
                 _fs.Write(_buffer, 0, n);
                 done += n;
             }

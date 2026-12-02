@@ -38,4 +38,18 @@
     <Content Include="..\..\7-Zip\7z.dll" Link="7-Zip\7z.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\7-Zip\License.txt" Link="7-Zip\License.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!--
+    WinUI 自带 80 多种语言的界面资源，各占一个文件夹。程序界面只有中文，只保留简体中文和英文（系统找不到对应语言时的后备），
+    发布后删掉其余语言文件夹。只删名字像 xx-YY 的文件夹，Microsoft.UI.Xaml、runtimes 等不受影响。
+  -->
+  <Target Name="KeepChineseAndEnglishResources" AfterTargets="Publish">
+    <ItemGroup>
+      <_PublishedDir Include="$([System.IO.Directory]::GetDirectories('$(PublishDir)'))" />
+      <_LanguageDirToRemove Include="@(_PublishedDir)"
+        Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(_PublishedDir.Filename)%(_PublishedDir.Extension)', '^[A-Za-z]{2,3}(-[A-Za-z]+)+$')) and '%(_PublishedDir.Filename)%(_PublishedDir.Extension)' != 'zh-CN' and '%(_PublishedDir.Filename)%(_PublishedDir.Extension)' != 'en-US'" />
+    </ItemGroup>
+    <RemoveDir Directories="@(_LanguageDirToRemove)" />
+    <Message Importance="high" Text="删除语言文件夹 @(_LanguageDirToRemove->Count()) 个" />
+  </Target>
 </Project>

@@ -31,7 +31,7 @@ jobs:
       - name: 检查产物
         shell: pwsh
         run: |
-          foreach ($f in @("BetterUnzip.exe", "7-Zip\7z.exe", "7-Zip\7z.dll", "Assets\app.ico")) {
+          foreach ($f in @("BetterUnzip.exe", "7-Zip\7z.exe", "7-Zip\7z.dll", "Assets\app.ico", "zh-CN", "en-us", "Microsoft.UI.Xaml")) {
             if (-not (Test-Path "artifacts/BetterUnzip/$f")) { throw "缺少 $f" }
           }
           Get-ChildItem artifacts/BetterUnzip -Recurse -File | Measure-Object -Property Length -Sum | ForEach-Object { "PERF 产物共 $($_.Count) 个文件，$([math]::Round($_.Sum / 1MB, 1)) MB" }
