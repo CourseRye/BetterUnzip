@@ -325,7 +325,7 @@ jobs:
             (Get-Content -Raw prev/BetterUnzip-win-x64-files.json | ConvertFrom-Json).files.PSObject.Properties | ForEach-Object { $prev[$_.Name] = $_.Value }
           }
           "上一版清单：$($prev.Count) 个文件"
-          $own = { param($rel) $rel -match '^(BetterUnzip|OnlyUnzip)\.' -or $rel -like '*.pri' -or $rel -like '*.xbf' -or $rel -like '7-Zip/*' -or $rel -like 'Assets/*' }
+          $own = { param($rel) $rel -match '^(BetterUnzip|OnlyUnzip)\.' -or $rel -eq 'resources.pri' -or $rel -like '*.xbf' -or $rel -like '7-Zip/*' -or $rel -like 'Assets/*' }
           $patch = @($files.Keys | Where-Object { (& $own $_) -or ($prev.Count -gt 0 -and $prev[$_] -ne $files[$_]) })
           if ($patch -notcontains 'BetterUnzip.exe') { $patch += 'BetterUnzip.exe' }
           Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
@@ -335,6 +335,8 @@ jobs:
           [ordered]@{ files = $files; patch = $patch } | ConvertTo-Json -Depth 3 -Compress | Set-Content -Encoding utf8NoBOM artifacts/BetterUnzip-win-x64-files.json
           "小包 $($patch.Count) 个文件，{0:N2} MB；完整包 {1:N1} MB" -f ((Get-Item artifacts/BetterUnzip-win-x64-patch.zip).Length/1MB), ((Get-Item artifacts/BetterUnzip-win-x64.zip).Length/1MB)
           $patch
+          # 第一次发布时没有上一版清单，下载失败不算错误
+          exit 0
 
       - uses: actions/upload-artifact@v4
         with:
