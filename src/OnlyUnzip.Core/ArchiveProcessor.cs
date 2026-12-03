@@ -129,17 +129,21 @@ public sealed class ArchiveProcessor
         }
     }
 
-    /// <summary>测试或解压一个文件。解压时先放入唯一的临时文件夹，成功后再按模式移出。</summary>
-    public async Task<(ArchiveResult Result, string? MainPath, List<string> AllPaths)> ProcessAsync(
+    /// <summary>
+    /// 测试或解压一个文件。解压时先放入唯一的临时文件夹，成功后再按模式移出。
+    /// Nested 是解出的文件里本身是压缩包的那些（已经是移动后的路径），供递归解压直接使用；
+    /// 为 null 表示不知道（走了 7z.exe），需要扫描解压出的文件夹。
+    /// </summary>
+    public async Task<(ArchiveResult Result, string? MainPath, List<string> AllPaths, List<string>? Nested)> ProcessAsync(
         ArchiveItem item, IReadOnlyList<string> candidates, CancellationToken ct)
     {
         var none = new List<string>();
         var file = item.FilePath;
-        if (!File.Exists(file)) return (ArchiveResult.Skip("文件不存在"), null, none);
+        if (!File.Exists(file)) return (ArchiveResult.Skip("文件不存在"), null, none, null);
 
         var codePage = ResolveCodePage(file);
         var found = await FindPasswordAsync(file, candidates, codePage, ct, item.Members).ConfigureAwait(false);
-        if (!found.IsSuccess || _s.RunMode == ArchiveMode.Test) return (found, null, none);
+        if (!found.IsSuccess || _s.RunMode == ArchiveMode.Test) return (found, null, none, null);
 
         var password = found.Password ?? Constants.FakePassword;
         var targetDir = Path.GetDirectoryName(file)!;
@@ -149,16 +153,18 @@ public sealed class ArchiveProcessor
         _sink.ExtractProgress(0);
         var rules = _s.FilterEnabled ? _s.FilterRules : new List<string>();
         // 优先在进程内解压；不适合的格式交给 7z.exe
+        var nestedInTemp = new List<string>();
         var extract = UseNativeLibrary
             ? await SevenZipNative.ExtractAsync(_client.ExePath, item.Members, password, temp, rules, codePage,
-                _sink.ExtractProgress, ct).ConfigureAwait(false)
+                _sink.ExtractProgress, ct, nestedInTemp).ConfigureAwait(false)
             : null;
+        var knowsNested = extract is not null;
         extract ??= await _client.ExtractAsync(file, password, temp, rules, codePage,
             _sink.ExtractProgress, ct).ConfigureAwait(false);
         if (!extract.IsSuccess)
         {
             TryDelete(temp);
-            return (extract, null, none);
+            return (extract, null, none, null);
         }
 
         try
@@ -166,15 +172,16 @@ public sealed class ArchiveProcessor
             if (!Directory.Exists(temp)) Directory.CreateDirectory(temp);
             _sink.Step("整理文件");
             var title = ArchiveNaming.GetTitle(Path.GetFileName(file));
-            var main = ExtractLayout.Place(temp, targetDir, title, _s.Layout);
+            var nested = knowsNested ? new List<string>() : null;
+            var main = ExtractLayout.Place(temp, targetDir, title, _s.Layout, nestedInTemp, nested);
             TryDelete(temp);
             _sink.ExtractProgress(100);
-            return (ArchiveResult.Success(password), main, new List<string> { main });
+            return (ArchiveResult.Success(password), main, new List<string> { main }, nested);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // 移动失败时保留临时文件夹，避免丢失已解压的内容
-            return (ArchiveResult.Fail(ResultKind.UnknownError, $"整理文件失败：{e.Message}，已解压的内容保留在 {temp}"), null, none);
+            return (ArchiveResult.Fail(ResultKind.UnknownError, $"整理文件失败：{e.Message}，已解压的内容保留在 {temp}"), null, none, null);
         }
     }
 

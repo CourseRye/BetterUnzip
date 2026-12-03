@@ -532,6 +532,8 @@ public sealed class Tests
         WriteFile("tree/子目录/深/b.url", "[InternetShortcut]");
         WriteFile("tree/子目录/深/c.bin", new string('x', 300_000));
         Directory.CreateDirectory(Out("tree/空目录"));
+        File.SetLastWriteTimeUtc(Out("tree/a.txt"), new DateTime(2020, 1, 2, 3, 4, 6, DateTimeKind.Utc));
+        File.SetAttributes(Out("tree/子目录/中文 文件.txt"), FileAttributes.ReadOnly);
         var tree = Out("tree");
         var cases = new (string Name, string Path, string Password, string[] Rules)[]
         {
@@ -549,11 +551,70 @@ public sealed class Tests
             True(r1 is { IsSuccess: true }, name + " 7z.dll：" + r1?.Kind + r1?.Detail);
             True(r2.IsSuccess, name + " 7z.exe：" + r2.Kind + r2.Detail);
             Eq(Listing(viaExe), Listing(viaDll), name + " 文件和内容");
+            Eq(TimesAndAttributes(viaExe), TimesAndAttributes(viaDll), name + " 修改时间和属性");
         }
 
         // 错误密码：报告为密码错误
         var bad = await SevenZipNative.ExtractAsync(_sevenZip, new[] { cases[1].Path }, "wrong", Out("bad"), Array.Empty<string>(), null, null, CancellationToken.None);
         Eq(ResultKind.WrongPassword, bad?.Kind, "错误密码");
+    }
+
+    private static string TimesAndAttributes(string root)
+    {
+        if (!Directory.Exists(root)) return "(无)";
+        var lines = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Select(p => Path.GetRelativePath(root, p).Replace('\\', '/') + " " + File.GetLastWriteTimeUtc(p).ToString("o") +
+                         ((File.GetAttributes(p) & FileAttributes.ReadOnly) != 0 ? " 只读" : ""))
+            .OrderBy(l => l, StringComparer.Ordinal);
+        return string.Join("\n", lines);
+    }
+
+    /// <summary>解压时顺便认出的压缩包，必须和解压后逐个文件检查的结果完全一样。</summary>
+    public async Task T_Native_NestedArchivesMatchScan()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        WriteFile("n/src/x.txt", "x");
+        Directory.CreateDirectory(Out("n/tree/sub"));
+        await MakeArchive(Out("n/tree/a.zip"), new[] { Out("n/src/x.txt") }, type: "zip");
+        await MakeArchive(Out("n/tree/sub/b.7z"), new[] { Out("n/src/x.txt") });
+        File.Move(Out("n/tree/sub/b.7z"), Out("n/tree/sub/改过名.abc"));
+        await MakeArchive(Out("n/tree/sub/doc.zip"), new[] { Out("n/src/x.txt") }, type: "zip");
+        File.Move(Out("n/tree/sub/doc.zip"), Out("n/tree/sub/doc.docx"));
+        await MakeArchive(Out("n/tree/v.7z"), new[] { Out("n/src/x.txt") }, volumeSize: "1k");
+        WriteFile("n/tree/plain.txt", "plain");
+        WriteFile("n/tree/empty.bin", "");
+        var outer = await MakeArchive(Out("n/outer.7z"), new[] { Out("n/tree") });
+
+        foreach (var layout in new[] { ExtractLayoutMode.Tidy, ExtractLayoutMode.Flatten })
+        {
+            var temp = Out("n/temp-" + layout);
+            var nested = new List<string>();
+            var r = await SevenZipNative.ExtractAsync(_sevenZip, new[] { outer }, Constants.FakePassword, temp,
+                Array.Empty<string>(), null, null, CancellationToken.None, nested);
+            True(r is { IsSuccess: true }, "解压：" + r?.Kind + r?.Detail);
+            var moved = new List<string>();
+            var dest = ExtractLayout.Place(temp, Out("n/final-" + layout), "outer", layout, nested, moved);
+            var scanned = Directory.GetFiles(dest, "*", SearchOption.AllDirectories).Where(FileCollector.IsArchive)
+                .Select(p => Path.GetRelativePath(dest, p)).OrderBy(p => p, StringComparer.Ordinal).ToList();
+            var found = moved.Select(p => Path.GetRelativePath(dest, p)).OrderBy(p => p, StringComparer.Ordinal).ToList();
+            Eq(string.Join(" | ", scanned), string.Join(" | ", found), layout + " 认出的压缩包");
+            True(found.Any(f => f.EndsWith("改过名.abc")) && !found.Any(f => f.EndsWith(".docx")), string.Join(" | ", found));
+            True(moved.All(File.Exists), "移动后的路径应存在");
+        }
+    }
+
+    public void T_DictionarySizeAndParallelism()
+    {
+        Eq<long?>(1L << 24, SevenZipNative.ParseDictionarySize("LZMA2:24 7zAES:19"));
+        Eq<long?>(1L << 26, SevenZipNative.ParseDictionarySize("BCJ2 LZMA:26 LZMA:20:lc0:lp2"));
+        Eq<long?>(1536L << 20, SevenZipNative.ParseDictionarySize("LZMA2:1536m 7zAES:19"));
+        Eq<long?>(32L << 20, SevenZipNative.ParseDictionarySize("v5:32m:m3"));
+        Eq<long?>(1L << 24, SevenZipNative.ParseDictionarySize("PPMD:o6:mem24"));
+        Eq<long?>(null, SevenZipNative.ParseDictionarySize("Deflate"));
+        Eq<long?>(null, SevenZipNative.ParseDictionarySize("AES-256 Deflate"));
+        Eq(int.MaxValue, SevenZipNative.MemoryLimitedParallelism(null));
+        True(SevenZipNative.MemoryLimitedParallelism(1L << 30) <= 1, "1 GB 字典只能一个一个试");
+        True(SevenZipNative.MemoryLimitedParallelism(1L << 24) >= 8, "16 MB 字典不应限制");
     }
 
     private static string Listing(string root)
@@ -703,6 +764,50 @@ public sealed class Tests
         True(items.Count >= 2, $"应递归处理嵌套压缩包，实际 {items.Count} 个");
         True(items.All(i => i.Result.IsSuccess), string.Join(",", items.Select(i => i.Result.Text)));
         Eq(items.Count, summary.Success);
+    }
+
+    /// <summary>
+    /// 性能基线：一个装着大量小文件、里面还套着一个压缩包的 zip。
+    /// 分别测 7z.dll 直接解压的耗时，和完整流程（解压、整理、递归解压、移到回收站）的耗时。
+    /// </summary>
+    public async Task T_Perf_ManySmallFiles()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const int count = 10_000;
+        var src = Out("many");
+        for (var i = 0; i < count; i++)
+        {
+            var path = Path.Combine(src, "d" + i % 50, $"f{i}.txt");
+            if (i < 50) Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, "small file " + i);
+        }
+        await MakeArchive(Out("inner.zip"), new[] { Path.Combine(src, "d0") }, type: "zip", level: 1);
+        File.Move(Out("inner.zip"), Path.Combine(src, "inner.zip"));
+        var outer = await MakeArchive(Out("many.zip"), new[] { src }, type: "zip", level: 1);
+        Directory.Delete(src, true);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var r = await SevenZipNative.ExtractAsync(_sevenZip, new[] { outer }, Constants.FakePassword, Out("direct"),
+            Array.Empty<string>(), null, null, CancellationToken.None);
+        var directMs = sw.ElapsedMilliseconds;
+        True(r is { IsSuccess: true }, "7z.dll 解压：" + r?.Kind + r?.Detail);
+        Directory.Delete(Out("direct"), true);
+
+        // 同一台机器上 7z.exe 的耗时作参照：CI 机器每次快慢不同，看比值才有意义
+        sw.Restart();
+        var viaExe = await _client.ExtractAsync(outer, Constants.FakePassword, Out("exe"), Array.Empty<string>(), null, null, CancellationToken.None);
+        var exeMs = sw.ElapsedMilliseconds;
+        True(viaExe.IsSuccess, "7z.exe 解压：" + viaExe.Kind);
+        Directory.Delete(Out("exe"), true);
+
+        var env = MakeEnv(s => { s.RunMode = ArchiveMode.Extract; s.ExtractNested = true; });
+        sw.Restart();
+        var (summary, items) = await Run(env, outer);
+        var fullMs = sw.ElapsedMilliseconds;
+        True(items.Count >= 2 && items.All(i => i.Result.IsSuccess),
+            "应解压外层和内层：" + string.Join(",", items.Select(i => i.Result.Text)));
+        Console.WriteLine($"PERF {count} 个小文件：7z.exe 参照 {exeMs} ms；7z.dll 直接解压 {directMs} ms；" +
+                          $"完整流程（含整理、递归、回收站）{fullMs} ms，比直接解压多 {fullMs - directMs} ms，共 {summary.Total} 个压缩包");
     }
 
     public async Task T_Volumes_GroupAndDelete()

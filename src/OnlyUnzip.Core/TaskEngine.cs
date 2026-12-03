@@ -246,11 +246,12 @@ public sealed class TaskEngine : IProgressSink
             var list = BuildCandidates();
             try
             {
-                var (result, main, all) = await processor.ProcessAsync(item, list, _stopNow.Token).ConfigureAwait(false);
+                var (result, main, all, nested) = await processor.ProcessAsync(item, list, _stopNow.Token).ConfigureAwait(false);
                 item.Result = result;
                 item.ExtractPath = main;
                 foreach (var p in all) Touch(p);
-                if (result.IsSuccess && s.RunMode == ArchiveMode.Extract) extractedForRecursion.AddRange(all);
+                // 解压时已经认出了哪些是压缩包，递归时只处理它们，不再把解出的每个文件都打开看一遍
+                if (result.IsSuccess && s.RunMode == ArchiveMode.Extract) extractedForRecursion.AddRange(nested ?? all);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
             {
@@ -301,7 +302,7 @@ public sealed class TaskEngine : IProgressSink
         }
         try
         {
-            foreach (var m in item.Members) FileOps.DeleteToRecycleBin(m);
+            FileOps.DeleteToRecycleBin(item.Members);
             item.SourceRecycled = true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

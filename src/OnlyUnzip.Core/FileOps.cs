@@ -182,22 +182,28 @@ public static class FileOps
         }
     }
 
-    public static void DeleteToRecycleBin(string path)
+    public static void DeleteToRecycleBin(string path) => DeleteToRecycleBin(new[] { path });
+
+    /// <summary>一次调用把多个文件移到回收站（例如一组分卷），比逐个调用快得多。</summary>
+    public static void DeleteToRecycleBin(IEnumerable<string> paths)
     {
-        if (!Exists(path)) return;
+        var list = paths.Where(Exists).Select(Path.GetFullPath).ToList();
+        if (list.Count == 0) return;
         if (!OperatingSystem.IsWindows())
         {
-            DeletePath(path);
+            foreach (var p in list) DeletePath(p);
             return;
         }
         var op = new SHFILEOPSTRUCT
         {
             wFunc = FO_DELETE,
-            pFrom = Path.GetFullPath(path) + "\0\0",
+            // 多个路径用 \0 分隔，最后以两个 \0 结束
+            pFrom = string.Concat(list.Select(p => p + "\0")) + "\0",
             fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
         };
         var code = SHFileOperation(ref op);
-        if (code != 0 && Exists(path)) throw new IOException($"无法将文件移到回收站：{path}，错误码 {code}");
+        if (code != 0 && list.FirstOrDefault(Exists) is { } left)
+            throw new IOException($"无法将文件移到回收站：{left}，错误码 {code}");
     }
 
     /// <summary>删除文件夹内所有空的子文件夹，自底向上。</summary>
