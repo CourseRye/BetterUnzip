@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod platform;
+mod tray;
 
 use std::cell::RefCell;
 use std::fs::OpenOptions;
@@ -227,6 +228,14 @@ impl App {
 
     fn refresh_password_count(&self) {
         self.ui.set_password_count(format!("{} 个", self.passwords.count()).into());
+    }
+
+    fn save_window_size(&self) {
+        let size = self.ui.window().size().to_logical(self.ui.window().scale_factor());
+        self.settings.update(|s| {
+            s.window_width = size.width.round() as u32;
+            s.window_height = size.height.round() as u32;
+        });
     }
 
     fn load_settings_into_ui(&self) {
@@ -557,6 +566,8 @@ fn wire_drop(ui: &MainWindow) {
 }
 
 fn bring_to_front(ui: &MainWindow) {
+    // 窗口可能隐藏在托盘里，先显示出来
+    let _ = ui.show();
     ui.window().with_winit_window(|w| {
         w.set_minimized(false);
         w.focus_window();
@@ -628,15 +639,24 @@ fn main() {
         app.show_error("找不到 7-Zip，请重新下载 BetterUnzip");
     }
 
+    // 点 × 只隐藏到托盘，任务和监控照常进行；从托盘菜单「退出」才真正退出
     let a = app.clone();
     ui.window().on_close_requested(move || {
-        let size = a.ui.window().size().to_logical(a.ui.window().scale_factor());
-        a.settings.update(|s| {
-            s.window_width = size.width.round() as u32;
-            s.window_height = size.height.round() as u32;
-        });
-        a.engine.stop_now();
+        a.save_window_size();
         slint::CloseRequestResponse::HideWindow
+    });
+    let tray = tray::Tray::new(APP_NAME, |action| {
+        with_app(|a| match action {
+            tray::TrayAction::Show => bring_to_front(&a.ui),
+            tray::TrayAction::Exit => {
+                if a.ui.window().is_visible() {
+                    a.save_window_size();
+                }
+                a.engine.stop_now();
+                let _ = a.ui.hide();
+                let _ = slint::quit_event_loop();
+            }
+        })
     });
 
     ui.show().expect("无法显示窗口");
@@ -644,7 +664,14 @@ fn main() {
     if !startup.is_empty() {
         app.enqueue(startup, TaskSource::CommandLine);
     }
-    let _ = slint::run_event_loop();
+    if tray.is_some() {
+        let _ = slint::run_event_loop_until_quit();
+    } else {
+        // 没有托盘图标时（非 Windows 或添加失败），关闭窗口即退出
+        let _ = slint::run_event_loop();
+        app.engine.stop_now();
+    }
+    drop(tray);
     APP.with(|a| a.borrow_mut().take());
     drop(instance);
 }

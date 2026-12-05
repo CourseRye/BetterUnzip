@@ -138,6 +138,11 @@ jobs:
                 return true; }, IntPtr.Zero);
               return found;
             }
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+            public static IntPtr Tray() { return FindWindow("BetterUnzipTray", null); }
+            public static bool Visible(IntPtr h) { return IsWindowVisible(h); }
+            public static bool Post(IntPtr h, uint m, int w, int l) { return PostMessage(h, m, (IntPtr)w, (IntPtr)l); }
             public static string[] Windows(int pid) {
               var list = new System.Collections.Generic.List<string>();
               EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
@@ -197,7 +202,38 @@ jobs:
           "导出成功"
           Nav "返回"; Nav "返回"; Shot "home-back"
 
-          Stop-Process -Id $p.Id -Force
+          # 托盘：点 × 只隐藏窗口，进程不退出
+          $p.Refresh(); $main = $p.MainWindowHandle
+          function WaitVisible($want) {
+            $t = [Diagnostics.Stopwatch]::StartNew()
+            while ($t.ElapsedMilliseconds -lt 10000) { if ([Mouse]::Visible($main) -eq $want) { return }; Start-Sleep -Milliseconds 200 }
+            [Mouse]::Windows($p.Id)
+            throw "窗口可见状态应为 $want"
+          }
+          $tray = [Mouse]::Tray()
+          if ($tray -eq [IntPtr]::Zero) { throw "没有找到托盘窗口" }
+          "主窗口 $main"
+          [Mouse]::Windows($p.Id)
+          $p.CloseMainWindow() | Out-Null
+          WaitVisible $false
+          Start-Sleep -Seconds 2
+          if ($p.HasExited) { throw "点关闭后程序退出了，应只隐藏到托盘" }
+          "关闭后隐藏到托盘"
+          # 左键单击托盘图标（WM_APP+1 + WM_LBUTTONUP）重新显示窗口
+          [Mouse]::Post($tray, 0x8001, 0, 0x202) | Out-Null
+          WaitVisible $true
+          "单击托盘图标后窗口重新显示"
+          # 隐藏时再次运行 exe，窗口应弹出
+          $p.Refresh(); $p.CloseMainWindow() | Out-Null
+          WaitVisible $false
+          $third = Start-Process -FilePath "$app/BetterUnzip.exe" -PassThru
+          if (-not $third.WaitForExit(10000)) { throw "第三个实例没有退出" }
+          WaitVisible $true
+          "隐藏时再次运行 exe，窗口弹出"
+          # 托盘菜单「退出」（WM_COMMAND，命令 2）
+          [Mouse]::Post($tray, 0x111, 2, 0) | Out-Null
+          if (-not $p.WaitForExit(10000)) { Stop-Process -Id $p.Id -Force; throw "托盘菜单退出后进程没有结束" }
+          "托盘菜单退出，退出码 $($p.ExitCode)"
           Start-Sleep -Seconds 1
           if (Test-Path "$app/data/error.log") { Get-Content "$app/data/error.log"; throw "运行时记录了错误" }
           $lines = Get-Content "$app/data/history.jsonl"
