@@ -281,10 +281,5 @@ jobs:
           files: |
             artifacts/BetterUnzip-win-x64.zip
           name: BetterUnzip v${{ steps.ver.outputs.version }}
-          body: |
-            下载 BetterUnzip-win-x64.zip，解压后直接运行 BetterUnzip.exe，不需要安装，已自带 7-Zip。
-
-            1. 1.0.0 起用 Rust 重写，界面改用 Slint：安装包从约 200 MB 降到几 MB，启动更快，占用内存更少。
-            2. 不再自动更新：有新版时到 Releases 下载，关掉程序后解压到原来的文件夹覆盖即可，data 文件夹不受影响。
-            3. 从 0.x 升级：密码本（data/passwords.json）直接沿用；设置和历史记录从头开始。覆盖后可以删掉旧版留下的 .dll、语言文件夹等文件，只需保留 BetterUnzip.exe、7-Zip 和 data。
-            4. 功能说明见仓库首页的 README。
+          # 每次发布前更新这个文件里的“本版更新”
+          body_path: .github/release-notes.md
