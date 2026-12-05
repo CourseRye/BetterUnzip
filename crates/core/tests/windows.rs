@@ -1,0 +1,771 @@
+//! 需要 7z.dll 的测试，只在 Windows 上运行。测试用的压缩包由仓库里的 7-Zip/7z.exe 生成；
+//! 程序本身只用 7z.dll，7z.exe 在这里只是造数据和对照。
+
+#![cfg(windows)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bu_core::collector;
+use bu_core::engine::{Engine, Event, RunSummary, TaskSource};
+use bu_core::history::HistoryStore;
+use bu_core::keys::{derive_key, KeyProbe};
+use bu_core::layout::{self, LayoutMode};
+use bu_core::models::{ArchiveItem, ArchiveMode, ResultKind, FAKE_PASSWORD, TEMP_FOLDER_PREFIX};
+use bu_core::passwords::PasswordStore;
+use bu_core::settings::{AppSettings, SettingsStore};
+use bu_core::sevenzip::{NoSink, SevenZip, Sink};
+use bu_core::single_instance::SingleInstance;
+use bu_core::watcher::FolderWatcher;
+use bu_core::zipenc;
+
+fn repo() -> PathBuf {
+    let mut d = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    while !d.join("test-assets").is_dir() {
+        assert!(d.pop(), "找不到仓库根目录");
+    }
+    d
+}
+
+fn dll() -> PathBuf {
+    repo().join("7-Zip").join("7z.dll")
+}
+
+fn exe() -> PathBuf {
+    repo().join("7-Zip").join("7z.exe")
+}
+
+fn sz() -> SevenZip {
+    SevenZip::load(&dll()).expect("无法加载 7z.dll")
+}
+
+struct Ctx {
+    work: PathBuf,
+}
+
+impl Ctx {
+    fn new(name: &str) -> Ctx {
+        let work = std::env::temp_dir().join("bu-tests").join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+        Ctx { work }
+    }
+
+    fn out(&self, rel: &str) -> PathBuf {
+        self.work.join(rel)
+    }
+
+    fn write(&self, rel: &str, content: &[u8]) -> PathBuf {
+        let p = self.out(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, content).unwrap();
+        p
+    }
+
+    fn copy_asset(&self, name: &str, sub: Option<&str>) -> PathBuf {
+        let dir = match sub {
+            Some(s) => self.out(s),
+            None => self.work.clone(),
+        };
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join(name);
+        fs::copy(repo().join("test-assets").join(name), &dest).unwrap();
+        dest
+    }
+
+    fn no_temp_left(&self) {
+        let left = fs::read_dir(&self.work).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(TEMP_FOLDER_PREFIX));
+        assert!(!left, "临时文件夹应删除");
+    }
+}
+
+/// 用 7z.exe 生成测试压缩包。
+fn make(archive: &Path, inputs: &[&Path], password: Option<&str>, opts: &[&str]) -> PathBuf {
+    let mut cmd = Command::new(exe());
+    cmd.arg("a").arg("-y");
+    cmd.args(opts);
+    if let Some(pw) = password {
+        cmd.arg(format!("-p{pw}"));
+    }
+    cmd.arg("--").arg(archive);
+    cmd.args(inputs);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "创建压缩包失败：{}", String::from_utf8_lossy(&out.stdout));
+    archive.to_path_buf()
+}
+
+/// 用 7z.exe 解压，作为对照。
+fn extract_with_exe(archive: &Path, password: &str, out: &Path, rules: &[&str]) {
+    let mut cmd = Command::new(exe());
+    cmd.arg("x").arg("-y").arg("-aou").arg(format!("-p{password}")).arg(format!("-o{}", out.display()));
+    for r in rules {
+        cmd.arg(format!("-xr!{r}"));
+    }
+    cmd.arg("--").arg(archive);
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "7z.exe 解压失败：{}", String::from_utf8_lossy(&o.stdout));
+}
+
+fn wrong(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix}{i}")).collect()
+}
+
+fn random_bytes(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+struct Env {
+    settings: Arc<SettingsStore>,
+    passwords: Arc<PasswordStore>,
+    history: Arc<HistoryStore>,
+    engine: Engine,
+    rx: Receiver<Event>,
+}
+
+fn env(ctx: &Ctx, configure: impl FnOnce(&mut AppSettings)) -> Env {
+    let data = ctx.out("_data");
+    let settings = Arc::new(SettingsStore::new(&data.join("settings.json")));
+    settings.update(configure);
+    let passwords = Arc::new(PasswordStore::new(&data.join("passwords.json"), &data.join("backup")));
+    let history = Arc::new(HistoryStore::new(&data.join("history.jsonl")));
+    let (tx, rx) = channel();
+    let engine = Engine::new(settings.clone(), passwords.clone(), history.clone(), &dll(), move |e| {
+        let _ = tx.send(e);
+    });
+    Env { settings, passwords, history, engine, rx }
+}
+
+/// 等一轮结束；on_event 可以在中途对引擎做操作（例如停止）。
+fn wait(e: &Env, mut on_event: impl FnMut(&Event, &Engine)) -> (RunSummary, Vec<ArchiveItem>) {
+    let mut items = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ev = e.rx.recv_timeout(left).expect("任务超时");
+        on_event(&ev, &e.engine);
+        match ev {
+            Event::ItemFinished(item, _) => items.push(*item),
+            Event::RunFinished(s) => return (s, items),
+            Event::Error(msg) => panic!("引擎出错：{msg}"),
+            _ => {}
+        }
+    }
+}
+
+fn run(e: &Env, paths: &[PathBuf], mode: ArchiveMode) -> (RunSummary, Vec<ArchiveItem>) {
+    e.engine.enqueue(paths.to_vec(), TaskSource::User, mode);
+    wait(e, |_, _| {})
+}
+
+fn find(path: &Path, candidates: &[String]) -> bu_core::models::ArchiveResult {
+    sz().find_password(&[path.to_path_buf()], candidates, &Arc::new(AtomicBool::new(false)), &NoSink)
+}
+
+fn extract(files: &[PathBuf], password: &str, out: &Path, rules: &[String]) -> (bu_core::models::ArchiveResult, Vec<PathBuf>) {
+    let sink: Arc<dyn Sink> = Arc::new(NoSink);
+    sz().extract(files, password, out, rules, None, Arc::new(AtomicBool::new(false)), sink)
+}
+
+/// 文件夹里全部文件和内容的清单，用来比较两次解压的结果。
+fn listing(root: &Path) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let rel = e.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            if e.file_type().unwrap().is_dir() {
+                lines.push(format!("{rel}/"));
+                stack.push(e.path());
+            } else {
+                let data = fs::read(e.path()).unwrap();
+                let meta = e.metadata().unwrap();
+                let mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                lines.push(format!("{rel} {} {:x} {mtime}{}", data.len(), crc32(&data), if meta.permissions().readonly() { " 只读" } else { "" }));
+            }
+        }
+    }
+    lines.sort();
+    lines.join("\n")
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+// ---------- zip 文件名编码 ----------
+
+#[test]
+fn zip_encoding() {
+    let f = |n: &str| zipenc::detect(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zipenc").join(n));
+    assert_eq!(f("gbk.zip"), Some(936));
+    assert_eq!(f("sjis.zip"), Some(932));
+    assert_eq!(f("utf8noflag.zip"), Some(65001));
+    assert_eq!(f("utf8flag.zip"), None);
+    assert_eq!(f("ascii.zip"), None);
+}
+
+#[test]
+fn zip_encoding_extracts_correct_names() {
+    let c = Ctx::new("zipenc");
+    let src = c.out("sjis.zip");
+    fs::copy(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zipenc/sjis.zip"), &src).unwrap();
+    let e = env(&c, |_| {});
+    let (s, items) = run(&e, &[src], ArchiveMode::Extract);
+    assert_eq!(s.success, 1, "{:?}", items.first().map(|i| &i.result));
+    assert!(c.out("sjis/テスト画像です.txt").is_file(), "日文文件名应正确");
+    assert!(c.out("sjis/フォルダ/ファイル名.jpg").is_file(), "日文路径应正确");
+}
+
+// ---------- 找密码 ----------
+
+#[test]
+fn password_from_book() {
+    let c = Ctx::new("book");
+    let file = c.copy_asset("解压密码123 从文件名中读取密码.7z", None);
+    let e = env(&c, |_| {});
+    e.passwords.add(&["x".into(), "123".into()]);
+    let (s, items) = run(&e, &[file], ArchiveMode::Test);
+    assert_eq!(s.success, 1);
+    assert_eq!(items[0].result.password.as_deref(), Some("123"));
+    assert_eq!(e.passwords.entries().iter().find(|p| p.password == "123").unwrap().use_count, 1, "使用次数应加一");
+}
+
+#[test]
+fn wrong_password_without_source() {
+    let c = Ctx::new("wrongpw");
+    let file = c.copy_asset("解压密码123 从文件名中读取密码.7z", None);
+    let e = env(&c, |_| {});
+    e.passwords.add(&["x1".into(), "x2".into(), "x3".into()]);
+    let (_, items) = run(&e, &[file.clone()], ArchiveMode::Extract);
+    assert_eq!(items[0].result.kind, ResultKind::WrongPassword);
+    assert!(file.is_file() && !items[0].source_recycled, "失败时压缩包保持不动");
+}
+
+/// 几种常见的加密压缩包，正确密码排在候选的最后。
+fn encrypted_set(c: &Ctx) -> Vec<(&'static str, PathBuf, Option<&'static str>)> {
+    let small = c.write("src/small.txt", b"small");
+    let big = c.write("src/big.txt", &vec![b'b'; 200_000]);
+    let both: [&Path; 2] = [&small, &big];
+    let mut set = vec![
+        ("7z 文件名加密", make(&c.out("he.7z"), &both, Some("pw 7z"), &["-mhe=on"]), Some("pw 7z")),
+        ("7z 文件名不加密", make(&c.out("plain.7z"), &both, Some("pw7"), &[]), Some("pw7")),
+        ("zip ZipCrypto", make(&c.out("zc.zip"), &both, Some("zcPW"), &["-tzip"]), Some("zcPW")),
+        ("zip AES-256", make(&c.out("aes.zip"), &both, Some("aesPW"), &["-tzip", "-mem=AES256"]), Some("aesPW")),
+        ("zip 无密码", make(&c.out("none.zip"), &[&small], None, &["-tzip"]), None),
+    ];
+    // 旧版只测最小的文件：最小文件没加密时会误报为“无密码”
+    let mixed = c.out("mixed.zip");
+    make(&mixed, &[&small], None, &["-tzip"]);
+    make(&mixed, &[&big], Some("mixPW"), &["-tzip"]);
+    set.push(("zip 部分加密", mixed, Some("mixPW")));
+    set
+}
+
+#[test]
+fn finds_password_in_common_formats() {
+    let c = Ctx::new("formats");
+    let candidates = wrong("wrong", 20);
+    for (name, path, password) in encrypted_set(&c) {
+        let mut list = candidates.clone();
+        if let Some(p) = password {
+            list.push(p.to_string());
+        }
+        let r = find(&path, &list);
+        assert!(r.is_success(), "{name}：{r:?}");
+        assert_eq!(r.password.as_deref(), Some(password.unwrap_or(FAKE_PASSWORD)), "{name} 应找到正确密码");
+        if password.is_some() {
+            assert_eq!(find(&path, &candidates).kind, ResultKind::WrongPassword, "{name} 没有正确密码时");
+        }
+    }
+}
+
+#[test]
+fn special_character_password_and_file_name() {
+    let c = Ctx::new("special");
+    let pw = "a\"b c%PATH%&^|<>";
+    let src = c.write("src/x.txt", b"hello");
+    let archive = make(&c.out("special.7z"), &[&src], Some(pw), &["-mhe=on"]);
+    let odd = make(&c.out("100%PATH% & ^ (1).7z"), &[&src], None, &[]);
+    let e = env(&c, |_| {});
+    e.passwords.add(&["other".into(), pw.into()]);
+    let (_, items) = run(&e, &[archive, odd], ArchiveMode::Extract);
+    assert_eq!(items[0].result.password.as_deref(), Some(pw), "{:?}", items[0].result);
+    assert!(c.out("special/x.txt").is_file(), "应解压到同名文件夹");
+    assert!(c.out("100%PATH% & ^ (1)/x.txt").is_file(), "同名文件夹应保留原名");
+}
+
+#[test]
+fn key_filter_never_drops_right_password() {
+    let c = Ctx::new("keys");
+    let small = c.write("src/small.txt", b"small");
+    let big = c.write("src/big.txt", &vec![b'b'; 200_000]);
+    let both: [&Path; 2] = [&small, &big];
+    let cases = [
+        ("文件名加密 LZMA2", make(&c.out("k1.7z"), &both, Some("kpw1"), &["-mhe=on"]), "kpw1"),
+        ("文件名不加密 LZMA2", make(&c.out("k2.7z"), &both, Some("kpw2"), &[]), "kpw2"),
+        ("文件名不加密 LZMA", make(&c.out("k3.7z"), &both, Some("密码 3"), &["-m0=LZMA"]), "密码 3"),
+        ("头部不压缩", make(&c.out("k4.7z"), &both, Some("kpw4"), &["-mhc=off"]), "kpw4"),
+        ("文件名加密 LZMA", make(&c.out("k5.7z"), &both, Some("kpw5"), &["-mhe=on", "-m0=LZMA"]), "kpw5"),
+        ("单个文件文件名加密", make(&c.out("k6.7z"), &[&small], Some("kpw6"), &["-mhe=on"]), "kpw6"),
+        ("单个大文件文件名加密", make(&c.out("k7.7z"), &[&big], Some("kpw7"), &["-mhe=on"]), "kpw7"),
+    ];
+    for (name, path, password) in cases {
+        let probe = KeyProbe::read(&mut fs::File::open(&path).unwrap()).unwrap_or_else(|| panic!("{name} 应能读出加密参数"));
+        assert!(probe.may_match(&derive_key(password, probe.cycles, &probe.salt)), "{name} 正确密码必须通过预检");
+        let passed = wrong("w", 300).iter().filter(|w| probe.may_match(&derive_key(w, probe.cycles, &probe.salt))).count();
+        println!("INFO {name}：300 个错误密码有 {passed} 个通过预检");
+        assert!(passed <= 12, "{name} 预检应排除绝大多数错误密码，实际通过 {passed} 个");
+    }
+    let plain = make(&c.out("none.7z"), &[&small], None, &[]);
+    assert!(KeyProbe::read(&mut fs::File::open(plain).unwrap()).is_none(), "没加密的 7z 不需要预检");
+}
+
+#[test]
+fn key_cache_makes_repeat_fast() {
+    let c = Ctx::new("keycache");
+    let file = c.write("src/c.txt", &vec![b'c'; 50_000]);
+    let he = make(&c.out("cache-he.7z"), &[&file], Some("cachePW"), &["-mhe=on"]);
+    let plain = make(&c.out("cache-plain.7z"), &[&file], Some("cachePW"), &[]);
+    let mut list = wrong("cache", 300);
+    list.push("cachePW".into());
+    for path in [&he, &plain] {
+        let t = Instant::now();
+        let first = find(path, &list);
+        let first_ms = t.elapsed().as_millis();
+        let t = Instant::now();
+        let again = find(path, &list);
+        let again_ms = t.elapsed().as_millis();
+        assert_eq!(first.password.as_deref(), Some("cachePW"));
+        assert_eq!(again.password.as_deref(), Some("cachePW"));
+        println!("PERF 7z {}，301 个密码：首次 {first_ms} ms，密钥已缓存 {again_ms} ms", path.file_name().unwrap().to_string_lossy());
+        assert!(again_ms * 5 < first_ms || again_ms < 300, "缓存后应明显更快：首次 {first_ms} ms，再次 {again_ms} ms");
+    }
+    let other = make(&c.out("cache-other.7z"), &[&file], Some("cachePW"), &["-mhe=on"]);
+    let t = Instant::now();
+    assert_eq!(find(&other, &list).password.as_deref(), Some("cachePW"));
+    println!("PERF 7z 另一个压缩包用同一批密码：{} ms", t.elapsed().as_millis());
+}
+
+// ---------- 分卷、解压 ----------
+
+fn volumes_of(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn volumes_find_and_extract() {
+    let c = Ctx::new("volumes");
+    let bytes = random_bytes(400_000, 3);
+    let big = c.write("src/vol.bin", &bytes);
+    make(&c.out("v7.7z"), &[&big], Some("v7pw"), &["-v100k"]);
+    make(&c.out("v7he.7z"), &[&big], Some("v7he"), &["-mhe=on", "-v100k"]);
+    make(&c.out("vz.zip"), &[&big], Some("vzpw"), &["-tzip", "-mem=AES256", "-v100k"]);
+    let sets = [("7z 分卷", "v7.7z.", "v7pw"), ("7z 分卷文件名加密", "v7he.7z.", "v7he"), ("zip 分卷", "vz.zip.", "vzpw")];
+    for (name, prefix, password) in sets {
+        let files = volumes_of(&c.work, prefix);
+        assert!(files.len() >= 3, "{name} 应有多个分卷");
+        let mut list = wrong("v", 200);
+        list.push(password.into());
+        let t = Instant::now();
+        let r = sz().find_password(&files, &list, &Arc::new(AtomicBool::new(false)), &NoSink);
+        println!("PERF {name}，201 个密码：{} ms", t.elapsed().as_millis());
+        assert_eq!(r.password.as_deref(), Some(password), "{name}：{r:?}");
+        let out = c.out(&format!("x-{prefix}"));
+        let (ex, _) = extract(&files, password, &out, &[]);
+        assert!(ex.is_success(), "{name} 解压：{ex:?}");
+        assert_eq!(fs::read(out.join("vol.bin")).unwrap(), bytes, "{name} 解出的内容应一致");
+    }
+}
+
+#[test]
+fn volumes_group_and_delete() {
+    let c = Ctx::new("volgroup");
+    let big = c.write("src/big.bin", &random_bytes(300_000, 1));
+    make(&c.out("vol.7z"), &[&big], Some("vpw"), &["-v100k"]);
+    let vols = volumes_of(&c.work, "vol.7z.");
+    assert!(vols.len() >= 3);
+    let e = env(&c, |_| {});
+    e.passwords.add(&["vpw".into()]);
+    // 只拖入中间一个分卷，也应找到整组并处理
+    let (s, items) = run(&e, &[vols[1].clone()], ArchiveMode::Extract);
+    assert_eq!(items.len(), 1, "分卷应合并为一个任务");
+    assert!(items[0].result.is_success(), "{:?}", items[0].result);
+    assert_eq!(items[0].members.len(), vols.len());
+    assert!(c.out("vol/big.bin").is_file());
+    assert!(volumes_of(&c.work, "vol.7z.").is_empty(), "成功后所有分卷都应移到回收站");
+    assert!(items[0].source_recycled);
+    assert_eq!(s.success, 1);
+}
+
+#[test]
+fn missing_volume() {
+    let c = Ctx::new("missing");
+    let big = c.write("src/big.bin", &random_bytes(300_000, 2));
+    make(&c.out("mv.7z"), &[&big], None, &["-v100k"]);
+    fs::remove_file(c.out("mv.7z.002")).unwrap();
+    let e = env(&c, |_| {});
+    let (_, items) = run(&e, &[c.out("mv.7z.001")], ArchiveMode::Extract);
+    assert!(!items[0].result.is_success(), "缺少分卷不应成功");
+    c.no_temp_left();
+}
+
+/// 同一个压缩包，7z.dll 和 7z.exe 解出的文件应完全一样，包括修改时间和只读属性。
+#[test]
+fn extract_matches_exe() {
+    let c = Ctx::new("matches");
+    let a = c.write("tree/a.txt", b"a");
+    c.write("tree/子目录/中文 文件.txt", "中文内容".as_bytes());
+    c.write("tree/子目录/深/b.url", b"[InternetShortcut]");
+    c.write("tree/子目录/深/c.bin", &vec![b'x'; 300_000]);
+    fs::create_dir_all(c.out("tree/空目录")).unwrap();
+    fs::File::options().write(true).open(&a).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_577_934_246)).unwrap();
+    let ro = c.out("tree/子目录/中文 文件.txt");
+    let mut perm = fs::metadata(&ro).unwrap().permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(&ro, perm).unwrap();
+    let tree = c.out("tree");
+    let cases: Vec<(&str, PathBuf, &str, Vec<&str>)> = vec![
+        ("7z 文件名加密", make(&c.out("e1.7z"), &[&tree], Some("e1"), &["-mhe=on"]), "e1", vec![]),
+        ("zip AES", make(&c.out("e2.zip"), &[&tree], Some("e2"), &["-tzip", "-mem=AES256"]), "e2", vec![]),
+        ("zip 无密码 + 过滤", make(&c.out("e3.zip"), &[&tree], None, &["-tzip"]), FAKE_PASSWORD, vec!["*.url", "深"]),
+        ("7z 过滤", make(&c.out("e4.7z"), &[&tree], Some("e4"), &[]), "e4", vec!["*.URL"]),
+        ("tar", make(&c.out("e5.tar"), &[&tree], None, &["-ttar"]), FAKE_PASSWORD, vec![]),
+    ];
+    for (i, (name, path, password, rules)) in cases.iter().enumerate() {
+        let via_dll = c.out(&format!("dll-{i}"));
+        let via_exe = c.out(&format!("exe-{i}"));
+        let rules_owned: Vec<String> = rules.iter().map(|r| r.to_string()).collect();
+        let (r, _) = extract(std::slice::from_ref(path), password, &via_dll, &rules_owned);
+        assert!(r.is_success(), "{name} 7z.dll：{r:?}");
+        extract_with_exe(path, password, &via_exe, rules);
+        assert_eq!(listing(&via_exe), listing(&via_dll), "{name} 文件、内容、时间和属性");
+    }
+    // 错误密码：报告为密码错误
+    let (bad, _) = extract(std::slice::from_ref(&cases[1].1), "wrong", &c.out("bad"), &[]);
+    assert_eq!(bad.kind, ResultKind::WrongPassword);
+}
+
+/// 解压时顺便认出的压缩包，必须和解压后逐个文件检查的结果完全一样。
+#[test]
+fn nested_archives_match_scan() {
+    let c = Ctx::new("nested");
+    let x = c.write("n/src/x.txt", b"x");
+    fs::create_dir_all(c.out("n/tree/sub")).unwrap();
+    make(&c.out("n/tree/a.zip"), &[&x], None, &["-tzip"]);
+    make(&c.out("n/tree/sub/b.7z"), &[&x], None, &[]);
+    fs::rename(c.out("n/tree/sub/b.7z"), c.out("n/tree/sub/改过名.abc")).unwrap();
+    make(&c.out("n/tree/sub/doc.zip"), &[&x], None, &["-tzip"]);
+    fs::rename(c.out("n/tree/sub/doc.zip"), c.out("n/tree/sub/doc.docx")).unwrap();
+    make(&c.out("n/tree/v.7z"), &[&x], None, &["-v1k"]);
+    c.write("n/tree/plain.txt", b"plain");
+    c.write("n/tree/empty.bin", b"");
+    let outer = make(&c.out("n/outer.7z"), &[&c.out("n/tree")], None, &[]);
+    for mode in [LayoutMode::Tidy, LayoutMode::Flatten] {
+        let temp = c.out(&format!("n/temp-{mode:?}"));
+        let (r, nested) = extract(&[outer.clone()], FAKE_PASSWORD, &temp, &[]);
+        assert!(r.is_success(), "{r:?}");
+        let (dest, moved) = layout::place(&temp, &c.out(&format!("n/final-{mode:?}")), "outer", mode, &nested).unwrap();
+        let rel = |p: &PathBuf| p.strip_prefix(&dest).unwrap().to_string_lossy().to_string();
+        let mut scanned: Vec<String> = bu_core::fileops::walk_files(&dest).iter().filter(|p| collector::is_archive(p)).map(rel).collect();
+        let mut found: Vec<String> = moved.iter().map(rel).collect();
+        scanned.sort();
+        found.sort();
+        assert_eq!(scanned, found, "{mode:?} 认出的压缩包");
+        assert!(found.iter().any(|f| f.ends_with("改过名.abc")) && !found.iter().any(|f| f.ends_with(".docx")), "{found:?}");
+        assert!(moved.iter().all(|p| p.is_file()), "移动后的路径应存在");
+    }
+}
+
+#[test]
+fn extract_stop_is_fast() {
+    let c = Ctx::new("stop");
+    let src = c.write("src/huge.bin", &random_bytes(30_000_000, 4));
+    let path = make(&c.out("huge.7z"), &[&src], None, &["-mx1"]);
+    struct StopAt(Arc<AtomicBool>);
+    impl Sink for StopAt {
+        fn extract_progress(&self, p: u32) {
+            if p >= 1 {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let t = Instant::now();
+    let (r, _) = sz().extract(&[path], FAKE_PASSWORD, &c.out("huge-out"), &[], None, stop.clone(), Arc::new(StopAt(stop.clone())));
+    assert_eq!(r.kind, ResultKind::UserStopped);
+    assert!(t.elapsed() < Duration::from_secs(5), "停止应很快生效，实际 {:?}", t.elapsed());
+}
+
+// ---------- 整理方式 ----------
+
+#[test]
+fn tidy_layouts() {
+    let c = Ctx::new("tidy");
+    let files = [
+        c.copy_asset("智能解压测试（单文件）.zip", None),
+        c.copy_asset("解散文件夹测试（移动到顶层目录）.zip", None),
+        c.copy_asset("智能解压测试（双目录）.zip", None),
+        c.copy_asset("直接解压测试（双目录）.zip", None),
+        c.copy_asset("解压到同名目录测试（单文件不同名）.zip", None),
+    ];
+    let a = c.write("src/a.txt", b"a");
+    let b = c.write("src/b.txt", b"b");
+    let multi = make(&c.out("多项.7z"), &[&a, &b], None, &[]);
+    fs::create_dir_all(c.out("解压到同名目录测试（单文件不同名）")).unwrap();
+    let e = env(&c, |_| {});
+    let mut all = files.to_vec();
+    all.push(multi);
+    let (_, items) = run(&e, &all, ArchiveMode::Extract);
+    assert!(items.iter().all(|i| i.result.is_success()), "{:?}", items.iter().map(|i| &i.result).collect::<Vec<_>>());
+    assert!(c.out("智能解压测试（单文件）/智能解压单文件测试成功.txt").is_file(), "单个文件也放进同名文件夹，去掉中间的空壳");
+    let dest = c.out("解散文件夹测试（移动到顶层目录）");
+    assert!(dest.join("新建文本文档.txt").is_file() && dest.join("新建文本文档 (2).txt").is_file(), "资料/外层/中间/{{x,y}} 应变成 资料/{{x,y}}");
+    assert!(!fs::read_dir(&dest).unwrap().flatten().any(|e| e.path().is_dir()), "不应留下空壳文件夹");
+    assert!(c.out("智能解压测试（双目录）/层级2/新建文本文档.txt").is_file(), "第一层有多个项目时保留其下的结构");
+    assert!(c.out("智能解压测试（双目录）/层级2-2").is_dir(), "空文件夹也是原有结构的一部分");
+    assert!(c.out("直接解压测试（双目录）/直接解压测试双目录成功1/新建文本文档.txt").is_file());
+    assert!(c.out("直接解压测试（双目录）/直接解压测试双目录成功2").is_dir());
+    assert!(c.out("解压到同名目录测试（单文件不同名） (1)").is_dir(), "已存在同名文件夹时应编号");
+    assert!(c.out("多项/a.txt").is_file() && c.out("多项/b.txt").is_file());
+    c.no_temp_left();
+}
+
+#[test]
+fn flatten_layouts() {
+    let c = Ctx::new("flatten");
+    let file = c.copy_asset("解散文件夹测试（移动文件）.zip", None);
+    let one = c.write("src/一/同名.txt", b"1");
+    let two = c.write("src/二/同名.txt", b"2");
+    let dup = make(&c.out("重名.7z"), &[one.parent().unwrap(), two.parent().unwrap()], None, &[]);
+    let e = env(&c, |s| s.layout = LayoutMode::Flatten);
+    let (_, items) = run(&e, &[file, dup], ArchiveMode::Extract);
+    let dest = items[0].extract_path.clone().unwrap();
+    assert_eq!(dest, c.out("解散文件夹测试（移动文件）"));
+    let entries: Vec<PathBuf> = fs::read_dir(&dest).unwrap().flatten().map(|e| e.path()).collect();
+    assert!(entries.iter().all(|p| p.is_file()), "不应再有子文件夹");
+    assert_eq!(entries.len(), 3, "文件应全部平铺");
+    assert_eq!(fs::read_dir(c.out("重名")).unwrap().count(), 2, "重名文件都应保留");
+    c.no_temp_left();
+}
+
+#[test]
+fn filter_rules() {
+    let c = Ctx::new("filter");
+    let file = c.copy_asset("文件过滤测试.zip", None);
+    let e = env(&c, |s| {
+        s.filter_enabled = true;
+        s.filter_rules = vec!["*.xls*".into()];
+    });
+    let (_, items) = run(&e, &[file], ArchiveMode::Extract);
+    let files = bu_core::fileops::walk_files(items[0].extract_path.as_ref().unwrap());
+    assert!(!files.is_empty() && !files.iter().any(|f| f.to_string_lossy().contains(".xls")), "{files:?}");
+}
+
+#[test]
+fn recursive_and_tar_gz() {
+    let c = Ctx::new("recursive");
+    let file = c.copy_asset("递归解压测试.zip", None);
+    let e = env(&c, |_| {});
+    let (s, items) = run(&e, &[file], ArchiveMode::Extract);
+    assert!(items.len() >= 2, "应递归处理嵌套压缩包，实际 {} 个", items.len());
+    assert!(items.iter().all(|i| i.result.is_success()));
+    assert_eq!(s.success, items.len());
+
+    // 以前交给 7z.exe 的格式：tar.gz 先解出 tar，再继续解出里面的文件
+    let x = c.write("tgz/src/内容.txt", b"tgz");
+    let tar = make(&c.out("tgz/包.tar"), &[&x], None, &["-ttar"]);
+    let gz = make(&c.out("tgz/包.tar.gz"), &[&tar], None, &["-tgzip"]);
+    fs::remove_file(&tar).unwrap();
+    let (s, items) = run(&e, &[gz], ArchiveMode::Extract);
+    assert_eq!(s.success, 2, "{:?}", items.iter().map(|i| (&i.file_path, &i.result)).collect::<Vec<_>>());
+    let found = bu_core::fileops::walk_files(&c.out("tgz")).iter().any(|p| p.file_name().unwrap() == "内容.txt" && !p.starts_with(c.out("tgz/src")));
+    assert!(found, "tar.gz 里的文件应解出来");
+}
+
+/// 性能基线：一个装着大量小文件、里面还套着一个压缩包的 zip。
+#[test]
+fn perf_many_small_files() {
+    let c = Ctx::new("perf");
+    let count = 10_000;
+    let src = c.out("many");
+    for i in 0..count {
+        let p = src.join(format!("d{}", i % 50)).join(format!("f{i}.txt"));
+        if i < 50 {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        fs::write(&p, format!("small file {i}")).unwrap();
+    }
+    make(&c.out("inner.zip"), &[&src.join("d0")], None, &["-tzip", "-mx1"]);
+    fs::rename(c.out("inner.zip"), src.join("inner.zip")).unwrap();
+    let outer = make(&c.out("many.zip"), &[&src], None, &["-tzip", "-mx1"]);
+    fs::remove_dir_all(&src).unwrap();
+
+    let t = Instant::now();
+    let (r, _) = extract(&[outer.clone()], FAKE_PASSWORD, &c.out("direct"), &[]);
+    let direct = t.elapsed().as_millis();
+    assert!(r.is_success(), "{r:?}");
+    fs::remove_dir_all(c.out("direct")).unwrap();
+
+    // 同一台机器上 7z.exe 的耗时作参照：CI 机器每次快慢不同，看比值才有意义
+    let t = Instant::now();
+    extract_with_exe(&outer, FAKE_PASSWORD, &c.out("exe"), &[]);
+    let exe_ms = t.elapsed().as_millis();
+    fs::remove_dir_all(c.out("exe")).unwrap();
+
+    let e = env(&c, |_| {});
+    let t = Instant::now();
+    let (s, items) = run(&e, &[outer], ArchiveMode::Extract);
+    let full = t.elapsed().as_millis();
+    assert!(items.len() >= 2 && items.iter().all(|i| i.result.is_success()));
+    println!("PERF {count} 个小文件：7z.exe 参照 {exe_ms} ms；7z.dll 直接解压 {direct} ms；完整流程（含整理、递归、回收站）{full} ms，共 {} 个压缩包", s.total());
+}
+
+// ---------- 扩展名不对的压缩包 ----------
+
+#[test]
+fn disguised_extensions() {
+    let c = Ctx::new("disguise");
+    let src = c.write("src/e.txt", b"e");
+    let p = make(&c.out("p.7z"), &[&src], None, &[]);
+    fs::rename(p, c.out("伪装.dll")).unwrap();
+    let z = make(&c.out("z.zip"), &[&src], None, &["-tzip"]);
+    fs::copy(&z, c.out("文档.docx")).unwrap();
+    fs::rename(&z, c.out("资源.zip删除")).unwrap();
+    fs::write(c.out("真的.dll"), [b'M', b'Z', 0, 0, 1, 2, 3]).unwrap();
+    // 前面拼接了视频数据：文件开头不是压缩数据，不处理
+    let v = make(&c.out("v.7z"), &[&src], None, &[]);
+    let mut video = random_bytes(5000, 3);
+    video.extend(fs::read(&v).unwrap());
+    fs::write(c.out("视频.mp4"), video).unwrap();
+    fs::remove_file(v).unwrap();
+    fs::remove_dir_all(c.out("src")).unwrap();
+    let e = env(&c, |_| {});
+    let (_, items) = run(&e, &[c.work.clone()], ArchiveMode::Extract);
+    assert!(c.out("伪装/e.txt").is_file(), "7z 数据的 dll 应直接解压");
+    assert!(c.out("资源/e.txt").is_file(), "扩展名被改过的 zip 应直接解压");
+    assert!(c.out("文档.docx").is_file() && c.out("真的.dll").is_file() && c.out("视频.mp4").is_file());
+    assert_eq!(items.len(), 2, "{:?}", items.iter().map(|i| &i.file_path).collect::<Vec<_>>());
+}
+
+// ---------- 队列和停止 ----------
+
+#[test]
+fn queue_while_running() {
+    let c = Ctx::new("queue");
+    let a = c.copy_asset("测试模式 将密码写入文件名（无密码）.zip", Some("a"));
+    let b = c.copy_asset("解压删除原文件测试.zip", Some("b"));
+    let e = env(&c, |_| {});
+    e.engine.enqueue(vec![a], TaskSource::User, ArchiveMode::Test);
+    e.engine.enqueue(vec![b], TaskSource::User, ArchiveMode::Test);
+    let (s, _) = wait(&e, |_, _| {});
+    assert_eq!(s.success, 2, "两批都应处理");
+}
+
+#[test]
+fn stop_now() {
+    let c = Ctx::new("stopnow");
+    let big = c.write("src/huge.bin", &random_bytes(40_000_000, 4));
+    let archive = make(&c.out("huge.7z"), &[&big], None, &["-mx0"]);
+    fs::remove_file(&big).unwrap();
+    let e = env(&c, |_| {});
+    e.engine.enqueue(vec![archive.clone()], TaskSource::User, ArchiveMode::Extract);
+    let (s, items) = wait(&e, |ev, engine| {
+        if matches!(ev, Event::Step(s) if s == "解压") {
+            engine.stop_now();
+        }
+    });
+    assert!(s.stopped);
+    assert_eq!(items[0].result.kind, ResultKind::UserStopped);
+    c.no_temp_left();
+    assert!(s.remaining.contains(&archive), "被打断的文件应能继续");
+    assert!(archive.is_file(), "停止时压缩包保持不动");
+}
+
+#[test]
+fn stop_after_current_keeps_remaining() {
+    let c = Ctx::new("stopafter");
+    let a = c.copy_asset("测试模式 将密码写入文件名（无密码）.zip", Some("a"));
+    let b = c.copy_asset("解压删除原文件测试.zip", Some("b"));
+    let e = env(&c, |_| {});
+    e.engine.enqueue(vec![a, b.clone()], TaskSource::User, ArchiveMode::Test);
+    let (s, _) = wait(&e, |ev, engine| {
+        if matches!(ev, Event::ItemStarted { index: 1, .. }) {
+            engine.stop_after_current();
+        }
+    });
+    assert!(s.stopped);
+    assert_eq!(s.success, 1, "当前文件应处理完");
+    assert_eq!(s.remaining, vec![b]);
+}
+
+// ---------- 监视文件夹、单实例 ----------
+
+#[test]
+fn watcher_with_subfolders() {
+    let c = Ctx::new("watch");
+    let watch = c.out("watch");
+    let deep = watch.join("二级").join("三级");
+    fs::create_dir_all(&deep).unwrap();
+    let e = env(&c, |_| {});
+    let _w = FolderWatcher::start(&[watch.clone()], e.engine.clone(), Duration::from_millis(200), 1, |m| panic!("{m}")).unwrap();
+    fs::copy(repo().join("test-assets").join("解压删除原文件测试.zip"), watch.join("w.zip")).unwrap();
+    let (s, _) = wait(&e, |_, _| {});
+    assert_eq!(s.success, 1);
+    assert!(watch.join("w").join("新建文本文档.txt").is_file(), "应自动解压");
+    fs::copy(repo().join("test-assets").join("解压删除原文件测试.zip"), deep.join("w.zip")).unwrap();
+    let (s, _) = wait(&e, |_, _| {});
+    assert_eq!(s.success, 1);
+    assert!(deep.join("w").join("新建文本文档.txt").is_file(), "三级子文件夹里的压缩包应自动解压");
+    // 解压产生的新文件不应再次触发处理
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(e.history.recent().len(), 2, "不应重复处理");
+    let _ = &e.settings;
+}
+
+#[test]
+fn single_instance_forwards() {
+    let name = format!("BetterUnzipTest{}", std::process::id());
+    let (tx, rx) = channel();
+    let first = SingleInstance::try_start(&name, &[], move |a| {
+        let _ = tx.send(a);
+    });
+    assert!(first.is_some(), "第一个实例应成功");
+    let args = vec![PathBuf::from("/x/a.7z"), PathBuf::from("/x/b 1.zip")];
+    let second = std::thread::spawn({
+        let name = name.clone();
+        let args = args.clone();
+        move || SingleInstance::try_start(&name, &args, |_| {}).is_none()
+    })
+    .join()
+    .unwrap();
+    assert!(second, "第二个实例应转发后退出");
+    let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(got, args);
+}

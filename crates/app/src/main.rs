@@ -1,0 +1,650 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod platform;
+
+use std::cell::RefCell;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bu_core::engine::{Engine, Event, RunSummary, TaskSource};
+use bu_core::fileops::AppPaths;
+use bu_core::history::{HistoryRecord, HistoryStore, RECENT_COUNT};
+use bu_core::layout::LayoutMode;
+use bu_core::models::{ArchiveItem, ArchiveMode, ResultKind, ResultState, APP_NAME};
+use bu_core::passwords::{self, Imported, PasswordEntry, PasswordStore};
+use bu_core::settings::SettingsStore;
+use bu_core::single_instance::{normalize_args, SingleInstance};
+use bu_core::watcher::FolderWatcher;
+use chrono::{DateTime, Local};
+use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+
+slint::include_modules!();
+
+/// 界面线程上的全部状态。
+struct App {
+    ui: MainWindow,
+    paths: AppPaths,
+    settings: Arc<SettingsStore>,
+    passwords: Arc<PasswordStore>,
+    engine: Engine,
+    watcher: RefCell<Option<FolderWatcher>>,
+    temp_passwords: Rc<VecModel<SharedString>>,
+    results: Rc<VecModel<ResultRow>>,
+    watch_folders: Rc<VecModel<SharedString>>,
+    password_rows: Rc<VecModel<PasswordRow>>,
+    password_filter: RefCell<String>,
+    deleted: RefCell<Vec<PasswordEntry>>,
+    remaining: RefCell<Vec<PathBuf>>,
+    progress: RefCell<(usize, usize)>,
+    dropped: RefCell<Vec<PathBuf>>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+fn with_app(f: impl FnOnce(&Rc<App>)) {
+    APP.with(|a| {
+        if let Some(app) = a.borrow().as_ref() {
+            f(app)
+        }
+    });
+}
+
+fn log(paths: &AppPaths, message: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(paths.log_file()) {
+        let _ = writeln!(f, "[{}] {message}\n", Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+}
+
+fn time_text(t: &DateTime<Local>) -> String {
+    if t.date_naive() == Local::now().date_naive() { t.format("%H:%M").to_string() } else { t.format("%-m月%-d日").to_string() }
+}
+
+/// 首页结果列表中的一行：刚处理完的和历史记录用同一种说法。
+#[allow(clippy::too_many_arguments)]
+fn make_row(file: &Path, state: ResultState, needs_password: bool, result_text: &str, password: &str, extract: Option<&Path>, detail: &str, time: &DateTime<Local>) -> ResultRow {
+    let mut parts = vec![time_text(time), result_text.to_string()];
+    if !password.is_empty() {
+        parts.push(format!("密码 {password}"));
+    }
+    if !detail.is_empty() {
+        parts.push(detail.to_string());
+    }
+    let needs_password = needs_password && file.is_file();
+    ResultRow {
+        title: file_name(file).into(),
+        // 用全角空格分隔，不用符号
+        subtitle: parts.join("\u{3000}").into(),
+        state: match state {
+            ResultState::Success => 0,
+            ResultState::Skip => 1,
+            _ if needs_password => 2,
+            _ => 3,
+        },
+        can_open: state == ResultState::Success && extract.is_some(),
+        needs_password,
+        file_path: file.display().to_string().into(),
+        extract_path: extract.map(|p| p.display().to_string()).unwrap_or_default().into(),
+        password: password.into(),
+    }
+}
+
+fn row_from_item(item: &ArchiveItem, mode: ArchiveMode) -> ResultRow {
+    let text = if item.result.is_success() {
+        if mode == ArchiveMode::Extract { "已解压".to_string() } else { "已找到密码".to_string() }
+    } else {
+        item.result.text()
+    };
+    make_row(
+        &item.file_path,
+        item.result.state(),
+        item.result.kind == ResultKind::WrongPassword,
+        &text,
+        &item.result.password_text(),
+        item.extract_path.as_deref(),
+        &item.detail_text(),
+        &item.finished_at.unwrap_or_else(Local::now),
+    )
+}
+
+fn row_from_record(r: &HistoryRecord) -> ResultRow {
+    let text = if r.state != ResultState::Success {
+        r.result_text.clone()
+    } else if r.mode == ArchiveMode::Extract {
+        "已解压".into()
+    } else {
+        "已找到密码".into()
+    };
+    make_row(&r.file_path, r.state, r.needs_password, &text, &r.password, r.extract_path.as_deref(), &r.detail, &r.time)
+}
+
+impl App {
+    fn enqueue(&self, paths: Vec<PathBuf>, source: TaskSource) {
+        self.engine.enqueue(paths, source, ArchiveMode::Extract);
+    }
+
+    fn show_error(&self, message: &str) {
+        self.ui.set_global_error(true);
+        self.ui.set_global_message(message.into());
+    }
+
+    fn update_overall(&self) {
+        let (index, total) = *self.progress.borrow();
+        if total == 0 {
+            return;
+        }
+        let queued = self.engine.queued_batches();
+        let extra = if queued > 0 { format!("，还有 {queued} 批排队") } else { String::new() };
+        self.ui.set_overall_text(format!("{index} / {total}{extra}").into());
+    }
+
+    fn handle(&self, ev: Event) {
+        let ui = &self.ui;
+        match ev {
+            Event::RunStarted => {
+                *self.progress.borrow_mut() = (0, 0);
+                ui.set_busy(true);
+                ui.set_stopping(false);
+                ui.set_summary_message("".into());
+                ui.set_summary_resume(false);
+                ui.set_current_file("准备中".into());
+                ui.set_stage_text("".into());
+                ui.set_stage_progress(0.0);
+                ui.set_overall_text("".into());
+            }
+            Event::ItemStarted { index, total, file } => {
+                *self.progress.borrow_mut() = (index, total);
+                ui.set_current_file(file_name(&file).into());
+                ui.set_stage_text("检查压缩包".into());
+                ui.set_stage_progress(0.0);
+                self.update_overall();
+            }
+            Event::Step(s) => ui.set_stage_text(s.into()),
+            Event::PasswordProgress { done, total } => {
+                ui.set_stage_text(format!("找密码 {done} / {total}").into());
+                ui.set_stage_progress(if total == 0 { 0.0 } else { done as f32 / total as f32 });
+            }
+            Event::ExtractProgress(p) => {
+                ui.set_stage_text(format!("解压 {p}%").into());
+                ui.set_stage_progress(p as f32 / 100.0);
+            }
+            Event::ItemFinished(item, mode) => {
+                self.results.insert(0, row_from_item(&item, mode));
+                while self.results.row_count() > RECENT_COUNT {
+                    self.results.remove(self.results.row_count() - 1);
+                }
+                self.refresh_password_count();
+            }
+            Event::RunFinished(summary) => self.on_run_finished(summary),
+            Event::Notice(msg) => {
+                ui.set_summary_resume(false);
+                ui.set_summary_message(msg.into());
+            }
+            Event::Error(msg) => {
+                log(&self.paths, &msg);
+                self.show_error("处理出错，已记入日志");
+            }
+            Event::QueueChanged(_) => self.update_overall(),
+        }
+    }
+
+    fn on_run_finished(&self, summary: RunSummary) {
+        self.ui.set_busy(false);
+        self.ui.set_stopping(false);
+        // 每个文件的结果都在下面的列表里，不再重复汇总；只有停下来时提示可以接着做
+        if summary.remaining.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let remaining: Vec<PathBuf> = summary.remaining.into_iter().filter(|p| seen.insert(bu_core::fileops::path_key(p))).collect();
+        *self.remaining.borrow_mut() = remaining;
+        self.ui.set_summary_message("已停止".into());
+        self.ui.set_summary_resume(true);
+    }
+
+    fn sync_temp_passwords(&self) {
+        self.engine.set_temp_passwords(self.temp_passwords.iter().map(|s| s.to_string()).collect());
+    }
+
+    fn add_temp_passwords(&self, text: &str) {
+        for pw in passwords::parse_input(text) {
+            if !self.temp_passwords.iter().any(|p| p == pw.as_str()) {
+                self.temp_passwords.insert(0, pw.into());
+            }
+        }
+        self.sync_temp_passwords();
+    }
+
+    fn refresh_password_count(&self) {
+        self.ui.set_password_count(format!("{} 个", self.passwords.count()).into());
+    }
+
+    fn load_settings_into_ui(&self) {
+        let s = self.settings.snapshot();
+        self.ui.set_layout_index(if s.layout == LayoutMode::Flatten { 1 } else { 0 });
+        self.ui.set_extract_nested(s.extract_nested);
+        self.ui.set_filter_enabled(s.filter_enabled);
+        self.ui.set_filter_rules(s.filter_rules.join("\n").into());
+        self.ui.set_watch_enabled(s.watch_enabled && !s.watch_folders.is_empty());
+        self.watch_folders.set_vec(s.watch_folders.iter().map(|f| SharedString::from(f.as_str())).collect::<Vec<_>>());
+    }
+
+    fn apply_watcher(&self) {
+        let s = self.settings.snapshot();
+        // 先停掉旧的
+        self.watcher.borrow_mut().take();
+        if !s.watch_enabled {
+            return;
+        }
+        let folders: Vec<PathBuf> = s.watch_folders.iter().map(PathBuf::from).collect();
+        let paths = self.paths.clone();
+        let w = FolderWatcher::start(&folders, self.engine.clone(), Duration::from_secs(2), 2, move |msg| log(&paths, &msg));
+        *self.watcher.borrow_mut() = w;
+    }
+
+    fn pick_watch_folders(&self) -> bool {
+        let Some(picked) = rfd::FileDialog::new().set_title("选择要监视的文件夹").pick_folders() else { return false };
+        if picked.is_empty() {
+            return false;
+        }
+        self.settings.update(|s| {
+            for f in picked {
+                let f = f.display().to_string();
+                if !s.watch_folders.iter().any(|x| x.eq_ignore_ascii_case(&f)) {
+                    s.watch_folders.push(f);
+                }
+            }
+        });
+        true
+    }
+
+    // ---------- 密码本 ----------
+
+    fn reload_passwords(&self) {
+        let keyword = self.password_filter.borrow().trim().to_lowercase();
+        let entries = self.passwords.entries();
+        let total = entries.len();
+        let shown: Vec<PasswordRow> = entries
+            .into_iter()
+            .filter(|e| keyword.is_empty() || e.password.to_lowercase().contains(&keyword))
+            .map(|e| PasswordRow { password: e.password.into(), selected: false })
+            .collect();
+        let text = if keyword.is_empty() {
+            format!("{total} 个")
+        } else if shown.is_empty() {
+            "没有找到，回车添加".to_string()
+        } else {
+            format!("{} / {total}", shown.len())
+        };
+        self.password_rows.set_vec(shown);
+        self.ui.set_password_count_text(text.into());
+        self.ui.set_password_selected_count(0);
+        self.refresh_password_count();
+    }
+
+    fn password_info(&self, message: &str, error: bool, undo: bool) {
+        self.ui.set_password_info_error(error);
+        self.ui.set_password_info_undo(undo);
+        self.ui.set_password_info(message.into());
+    }
+
+    fn import_passwords(&self) {
+        let Some(files) = rfd::FileDialog::new()
+            .set_title("导入密码")
+            .add_filter("密码文件", &["txt", "ini", "json"])
+            .add_filter("所有文件", &["*"])
+            .pick_files()
+        else {
+            return;
+        };
+        let before = self.passwords.count();
+        let mut failed = Vec::new();
+        for f in &files {
+            match passwords::read_password_file(f) {
+                Ok(Imported::Entries(list)) => self.passwords.import(&list),
+                Ok(Imported::Passwords(list)) => {
+                    self.passwords.add(&list);
+                }
+                Err(e) => {
+                    log(&self.paths, &format!("导入密码失败：{}，{e}", f.display()));
+                    failed.push(file_name(f));
+                }
+            }
+        }
+        let added = self.passwords.count().saturating_sub(before);
+        self.reload_passwords();
+        let message = if added > 0 { format!("已导入 {added} 个") } else { "没有新密码".to_string() };
+        if failed.is_empty() {
+            self.password_info(&message, false, false);
+        } else {
+            let prefix = if added > 0 { format!("{message}，") } else { String::new() };
+            self.password_info(&format!("{prefix}无法读取 {}", failed.join("、")), true, false);
+        }
+    }
+
+    fn export_passwords(&self) {
+        let Some(path) = rfd::FileDialog::new().set_title("导出密码").set_file_name("BetterUnzip 密码本.txt").add_filter("文本文件", &["txt"]).save_file() else {
+            return;
+        };
+        match std::fs::write(&path, self.passwords.export_text()) {
+            Ok(()) => self.password_info("已导出", false, false),
+            Err(e) => {
+                log(&self.paths, &format!("导出密码失败：{e}"));
+                self.password_info("无法写入，换个位置试试", true, false);
+            }
+        }
+    }
+
+    /// 不弹确认框：直接删除，并提供撤销。
+    fn delete_selected_passwords(&self) {
+        let selected: Vec<String> = self.password_rows.iter().filter(|r| r.selected).map(|r| r.password.to_string()).collect();
+        if selected.is_empty() {
+            return;
+        }
+        let entries: Vec<PasswordEntry> = self.passwords.entries().into_iter().filter(|e| selected.contains(&e.password)).collect();
+        self.passwords.delete(&selected);
+        *self.deleted.borrow_mut() = entries;
+        self.reload_passwords();
+        self.password_info(&format!("已删除 {} 个", selected.len()), false, true);
+    }
+}
+
+fn wire(app: &Rc<App>) {
+    let ui = &app.ui;
+    let a = app.clone();
+    ui.on_pick_files(move || {
+        if let Some(files) = rfd::FileDialog::new().set_title("选择要解压的文件").pick_files() {
+            a.enqueue(files, TaskSource::User);
+        }
+    });
+    let a = app.clone();
+    ui.on_stop(move || a.engine.stop_now());
+    let a = app.clone();
+    ui.on_add_temp_password(move |t| a.add_temp_passwords(&t));
+    let a = app.clone();
+    ui.on_remove_temp_password(move |t| {
+        if let Some(i) = a.temp_passwords.iter().position(|p| p == t) {
+            a.temp_passwords.remove(i);
+        }
+        a.sync_temp_passwords();
+    });
+    let a = app.clone();
+    ui.on_resume(move || {
+        let remaining = std::mem::take(&mut *a.remaining.borrow_mut());
+        a.ui.set_summary_message("".into());
+        a.ui.set_summary_resume(false);
+        a.enqueue(remaining, TaskSource::User);
+    });
+    ui.on_open_result(|row| {
+        if !row.extract_path.is_empty() && Path::new(row.extract_path.as_str()).is_dir() {
+            platform::open_folder(Path::new(row.extract_path.as_str()));
+        } else {
+            platform::show_in_explorer(Path::new(row.file_path.as_str()));
+        }
+    });
+    // 在没找到密码的那一行输入密码：这个密码加入“先试的密码”，
+    // 本轮所有需要密码的文件一起重试（同一来源的压缩包往往是同一个密码），这一行先试。
+    let a = app.clone();
+    ui.on_retry_with_password(move |row, text| {
+        a.add_temp_passwords(&text);
+        let mut retry: Vec<PathBuf> = vec![PathBuf::from(row.file_path.as_str())];
+        let mut i = 0;
+        while i < a.results.row_count() {
+            let r = a.results.row_data(i).unwrap();
+            if r.needs_password && Path::new(r.file_path.as_str()).is_file() {
+                if r.file_path != row.file_path {
+                    retry.push(PathBuf::from(r.file_path.as_str()));
+                }
+                a.results.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        a.ui.set_summary_message("".into());
+        a.enqueue(retry, TaskSource::User);
+    });
+    let a = app.clone();
+    ui.on_reextract(move |row| {
+        let p = PathBuf::from(row.file_path.as_str());
+        if p.is_file() {
+            a.enqueue(vec![p], TaskSource::User);
+        } else {
+            a.ui.set_summary_resume(false);
+            a.ui.set_summary_message("压缩包已经不在原来的位置".into());
+        }
+    });
+    ui.on_open_extract_location(|row| platform::open_folder(Path::new(row.extract_path.as_str())));
+    ui.on_open_source_location(|row| platform::show_in_explorer(Path::new(row.file_path.as_str())));
+    ui.on_copy_text(|t| platform::copy_text(&t));
+
+    // 设置：每项修改立即保存
+    let a = app.clone();
+    ui.on_layout_changed(move |i| {
+        a.settings.update(|s| s.layout = if i == 1 { LayoutMode::Flatten } else { LayoutMode::Tidy });
+        a.ui.set_layout_index(i);
+    });
+    let a = app.clone();
+    ui.on_extract_nested_changed(move |v| {
+        a.settings.update(|s| s.extract_nested = v);
+        a.ui.set_extract_nested(v);
+    });
+    let a = app.clone();
+    ui.on_filter_enabled_changed(move |v| {
+        a.settings.update(|s| s.filter_enabled = v);
+        a.ui.set_filter_enabled(v);
+    });
+    let a = app.clone();
+    ui.on_filter_rules_changed(move |t| {
+        let rules: Vec<String> = t.replace('\r', "").split('\n').map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        a.settings.update(|s| s.filter_rules = rules);
+    });
+    // 打开开关时还没有文件夹，直接弹出选择框；取消就把开关关回去
+    let a = app.clone();
+    ui.on_watch_toggled(move |on| {
+        if on && a.settings.snapshot().watch_folders.is_empty() && !a.pick_watch_folders() {
+            a.ui.set_watch_enabled(false);
+            return;
+        }
+        a.settings.update(|s| s.watch_enabled = on);
+        a.load_settings_into_ui();
+        a.apply_watcher();
+    });
+    let a = app.clone();
+    ui.on_add_watch_folder(move || {
+        if a.pick_watch_folders() {
+            a.load_settings_into_ui();
+            a.apply_watcher();
+        }
+    });
+    let a = app.clone();
+    ui.on_remove_watch_folder(move |f| {
+        a.settings.update(|s| {
+            s.watch_folders.retain(|x| x != f.as_str());
+            // 最后一个文件夹也移除了，开关随之关闭
+            if s.watch_folders.is_empty() {
+                s.watch_enabled = false;
+            }
+        });
+        a.load_settings_into_ui();
+        a.apply_watcher();
+    });
+    let a = app.clone();
+    ui.on_open_data_folder(move || platform::open_folder(&a.paths.data_dir));
+    ui.on_open_url(|u| platform::open_url(&u));
+
+    // 密码本
+    let a = app.clone();
+    ui.on_password_page_opened(move || a.reload_passwords());
+    let a = app.clone();
+    ui.on_password_search_changed(move |t| {
+        *a.password_filter.borrow_mut() = t.to_string();
+        a.reload_passwords();
+    });
+    let a = app.clone();
+    ui.on_password_submit(move |t| {
+        let list = passwords::parse_input(&t);
+        if list.is_empty() {
+            return;
+        }
+        let added = a.passwords.add(&list);
+        *a.password_filter.borrow_mut() = String::new();
+        a.reload_passwords();
+        a.password_info(&if added > 0 { format!("已添加 {added} 个") } else { "已经有了".to_string() }, false, false);
+    });
+    let a = app.clone();
+    ui.on_password_import(move || a.import_passwords());
+    let a = app.clone();
+    ui.on_password_export(move || a.export_passwords());
+    let a = app.clone();
+    ui.on_password_toggle(move |i| {
+        let i = i as usize;
+        if let Some(mut r) = a.password_rows.row_data(i) {
+            r.selected = !r.selected;
+            a.password_rows.set_row_data(i, r);
+        }
+        let count = a.password_rows.iter().filter(|r| r.selected).count();
+        a.ui.set_password_selected_count(count as i32);
+    });
+    let a = app.clone();
+    ui.on_password_delete_selected(move || a.delete_selected_passwords());
+    let a = app.clone();
+    ui.on_password_undo(move || {
+        let entries = std::mem::take(&mut *a.deleted.borrow_mut());
+        a.passwords.import(&entries);
+        a.reload_passwords();
+        a.ui.set_password_info("".into());
+        a.ui.set_password_info_undo(false);
+    });
+}
+
+/// 拖到窗口任意位置都交给任务引擎，任务进行中也可以继续拖入。
+/// winit 每个文件发一次事件，攒一下再一起交给任务引擎。
+fn wire_drop(ui: &MainWindow) {
+    ui.window().on_winit_window_event(|_, ev| {
+        match ev {
+            winit::event::WindowEvent::HoveredFile(_) => with_app(|a| a.ui.set_dragging(true)),
+            winit::event::WindowEvent::HoveredFileCancelled => with_app(|a| a.ui.set_dragging(false)),
+            winit::event::WindowEvent::DroppedFile(p) => {
+                let p = p.clone();
+                with_app(|a| {
+                    a.ui.set_dragging(false);
+                    let first = a.dropped.borrow().is_empty();
+                    a.dropped.borrow_mut().push(p);
+                    if first {
+                        slint::Timer::single_shot(Duration::from_millis(30), || {
+                            with_app(|a| {
+                                let list = std::mem::take(&mut *a.dropped.borrow_mut());
+                                a.enqueue(list, TaskSource::User);
+                            })
+                        });
+                    }
+                });
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
+}
+
+fn bring_to_front(ui: &MainWindow) {
+    ui.window().with_winit_window(|w| {
+        w.set_minimized(false);
+        w.focus_window();
+    });
+}
+
+fn main() {
+    let paths = AppPaths::create_default();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let startup = normalize_args(&args, &cwd);
+
+    // 已有实例在运行时，把拖到 exe 上的文件转给它，然后直接退出
+    let Some(instance) = SingleInstance::try_start(APP_NAME, &startup, |list| {
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|a| {
+                bring_to_front(&a.ui);
+                if !list.is_empty() {
+                    a.enqueue(list, TaskSource::CommandLine);
+                }
+            })
+        });
+    }) else {
+        return;
+    };
+
+    let settings = Arc::new(SettingsStore::new(&paths.settings_file()));
+    let passwords_store = Arc::new(PasswordStore::new(&paths.password_file(), &paths.backup_dir()));
+    let history = Arc::new(HistoryStore::new(&paths.history_file()));
+    // 算过的 7z 密钥存在 data 文件夹，下次直接用
+    bu_core::keys::KEY_CACHE.use_file(&paths.key_cache_file());
+    let engine = Engine::new(settings.clone(), passwords_store.clone(), history.clone(), &paths.seven_zip_dll(), |ev| {
+        let _ = slint::invoke_from_event_loop(move || with_app(|a| a.handle(ev)));
+    });
+
+    let ui = MainWindow::new().expect("无法创建窗口");
+    let s = settings.snapshot();
+    ui.window().set_size(slint::LogicalSize::new(s.window_width.max(420) as f32, s.window_height.max(480) as f32));
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_seven_zip_version(bu_core::sevenzip::dll_version(&paths.seven_zip_dll()).into());
+
+    let app = Rc::new(App {
+        ui: ui.clone_strong(),
+        paths: paths.clone(),
+        settings,
+        passwords: passwords_store,
+        engine,
+        watcher: RefCell::new(None),
+        temp_passwords: Rc::new(VecModel::default()),
+        results: Rc::new(VecModel::from(history.recent().iter().map(row_from_record).collect::<Vec<_>>())),
+        watch_folders: Rc::new(VecModel::default()),
+        password_rows: Rc::new(VecModel::default()),
+        password_filter: RefCell::new(String::new()),
+        deleted: RefCell::new(Vec::new()),
+        remaining: RefCell::new(Vec::new()),
+        progress: RefCell::new((0, 0)),
+        dropped: RefCell::new(Vec::new()),
+    });
+    ui.set_temp_passwords(ModelRc::from(app.temp_passwords.clone()));
+    ui.set_results(ModelRc::from(app.results.clone()));
+    ui.set_watch_folders(ModelRc::from(app.watch_folders.clone()));
+    ui.set_password_rows(ModelRc::from(app.password_rows.clone()));
+    app.load_settings_into_ui();
+    app.refresh_password_count();
+    wire(&app);
+    APP.with(|a| *a.borrow_mut() = Some(app.clone()));
+    app.apply_watcher();
+    if !std::path::Path::new(&paths.seven_zip_dll()).is_file() {
+        app.show_error("找不到 7-Zip，请重新下载 BetterUnzip");
+    }
+
+    let a = app.clone();
+    ui.window().on_close_requested(move || {
+        let size = a.ui.window().size().to_logical(a.ui.window().scale_factor());
+        a.settings.update(|s| {
+            s.window_width = size.width.round() as u32;
+            s.window_height = size.height.round() as u32;
+        });
+        a.engine.stop_now();
+        slint::CloseRequestResponse::HideWindow
+    });
+
+    ui.show().expect("无法显示窗口");
+    wire_drop(&ui);
+    if !startup.is_empty() {
+        app.enqueue(startup, TaskSource::CommandLine);
+    }
+    let _ = slint::run_event_loop();
+    APP.with(|a| a.borrow_mut().take());
+    drop(instance);
+}

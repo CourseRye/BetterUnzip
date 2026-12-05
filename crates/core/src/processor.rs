@@ -1,0 +1,91 @@
+//! 单个压缩文件的找密码与解压流程。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use crate::fileops;
+use crate::layout;
+use crate::models::{ArchiveItem, ArchiveMode, ArchiveResult, ResultKind, FAKE_PASSWORD, TEMP_FOLDER_PREFIX};
+use crate::naming::{self, Signature};
+use crate::settings::AppSettings;
+use crate::sevenzip::{SevenZip, Sink};
+use crate::zipenc;
+
+/// 处理一个压缩包的结果。
+pub struct Processed {
+    pub result: ArchiveResult,
+    /// 解压到的同名文件夹。
+    pub main: Option<PathBuf>,
+    /// 解出的文件里本身是压缩包的那些（已经是移动后的路径），供递归解压直接使用。
+    pub nested: Vec<PathBuf>,
+}
+
+impl Processed {
+    fn only(result: ArchiveResult) -> Self {
+        Self { result, main: None, nested: Vec::new() }
+    }
+}
+
+/// zip 文件名编码总是自动识别；识别不出时交给 7-Zip 按系统默认处理。
+pub fn resolve_code_page(file: &Path) -> Option<u32> {
+    let looks_zip = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) || naming::detect_file(file) == Signature::Zip;
+    if looks_zip { zipenc::detect(file) } else { None }
+}
+
+fn temp_name() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mix = (n as u64) ^ ((std::process::id() as u64) << 32) ^ (&n as *const _ as u64);
+    format!("{TEMP_FOLDER_PREFIX}{:08x}", (mix.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32)
+}
+
+/// 找密码，解压时先放入唯一的临时文件夹，成功后再按整理方式移出。
+pub fn process(
+    sz: &SevenZip,
+    item: &ArchiveItem,
+    candidates: &[String],
+    s: &AppSettings,
+    mode: ArchiveMode,
+    stop: &Arc<AtomicBool>,
+    sink: &Arc<dyn Sink>,
+) -> Processed {
+    let file = &item.file_path;
+    if !file.is_file() {
+        return Processed::only(ArchiveResult::skip(Some("文件不存在")));
+    }
+    sink.step("检查压缩包");
+    let found = sz.find_password(&item.members, candidates, stop, sink.as_ref());
+    if !found.is_success() || mode == ArchiveMode::Test {
+        return Processed::only(found);
+    }
+
+    let password = found.password.clone().unwrap_or_else(|| FAKE_PASSWORD.to_string());
+    let target_dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    let temp = target_dir.join(temp_name());
+    sink.step("解压");
+    sink.extract_progress(0);
+    let rules: Vec<String> = if s.filter_enabled { s.filter_rules.clone() } else { Vec::new() };
+    let code_page = resolve_code_page(file);
+    let (extract, nested_in_temp) = sz.extract(&item.members, &password, &temp, &rules, code_page, stop.clone(), sink.clone());
+    if !extract.is_success() {
+        let _ = fileops::delete_path(&temp);
+        return Processed::only(extract);
+    }
+
+    let _ = std::fs::create_dir_all(&temp);
+    sink.step("整理文件");
+    let title = naming::get_title(&file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    match layout::place(&temp, &target_dir, &title, s.layout, &nested_in_temp) {
+        Ok((main, nested)) => {
+            let _ = fileops::delete_path(&temp);
+            sink.extract_progress(100);
+            Processed { result: ArchiveResult::success(Some(password)), main: Some(main), nested }
+        }
+        // 移动失败时保留临时文件夹，避免丢失已解压的内容
+        Err(e) => Processed::only(ArchiveResult::fail_with(
+            ResultKind::UnknownError,
+            format!("整理文件失败：{e}，已解压的内容保留在 {}", temp.display()),
+        )),
+    }
+}

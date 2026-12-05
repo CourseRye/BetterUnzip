@@ -1,0 +1,903 @@
+import { Button, LineEdit, ListView, ProgressIndicator, Switch, ComboBox, TextEdit, ScrollView, Palette } from "std-widgets.slint";
+
+// Windows 自带的图标字体
+global Icons {
+    out property <string> font: "Segoe MDL2 Assets";
+    out property <string> settings: "\u{E713}";
+    out property <string> back: "\u{E72B}";
+    out property <string> drop: "\u{E896}";
+    out property <string> close: "\u{E711}";
+    out property <string> check: "\u{E73E}";
+    out property <string> warning: "\u{E7BA}";
+    out property <string> lock: "\u{E72E}";
+    out property <string> error: "\u{EA39}";
+    out property <string> chevron: "\u{E76C}";
+}
+
+global Theme {
+    out property <color> success: #2e8b57;
+    out property <color> warn: #b8860b;
+    out property <color> fail: #cd5c5c;
+    out property <brush> card: Palette.color-scheme == ColorScheme.dark ? #ffffff0f : #ffffffb3;
+    out property <brush> card-border: Palette.color-scheme == ColorScheme.dark ? #ffffff14 : #0000000f;
+    out property <brush> secondary: Palette.color-scheme == ColorScheme.dark ? #ffffffa0 : #00000090;
+    out property <brush> hover: Palette.color-scheme == ColorScheme.dark ? #ffffff0f : #00000008;
+}
+
+export struct ResultRow {
+    title: string,
+    subtitle: string,
+    // 0 成功，1 跳过，2 需要密码，3 失败
+    state: int,
+    can-open: bool,
+    needs-password: bool,
+    file-path: string,
+    extract-path: string,
+    password: string,
+}
+
+export struct PasswordRow {
+    password: string,
+    selected: bool,
+}
+
+component IconText inherits Text {
+    font-family: Icons.font;
+    font-size: 16px;
+    vertical-alignment: center;
+    horizontal-alignment: center;
+}
+
+component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    in property <length> icon-size: 16px;
+    callback clicked;
+    width: 40px;
+    height: 32px;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.hover : transparent;
+    IconText {
+        text: root.icon;
+        font-size: root.icon-size;
+        color: Palette.foreground;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.card-border;
+}
+
+component Secondary inherits Text {
+    color: Theme.secondary;
+    font-size: 12px;
+    overflow: elide;
+    vertical-alignment: center;
+}
+
+/// 一条提示：信息或错误，可以带一个按钮，可以关掉。
+component Banner inherits Rectangle {
+    in property <string> message;
+    in property <bool> is-error;
+    in property <string> action;
+    callback action-clicked;
+    callback closed;
+    height: message == "" ? 0px : 48px;
+    visible: message != "";
+    border-radius: 6px;
+    background: is-error ? (Palette.color-scheme == ColorScheme.dark ? #442726 : #fde7e9) : (Palette.color-scheme == ColorScheme.dark ? #ffffff0f : #f6f6f6);
+    border-width: 1px;
+    border-color: Theme.card-border;
+    HorizontalLayout {
+        cross-axis-alignment: center;
+        padding-left: 16px;
+        padding-right: 4px;
+        spacing: 12px;
+        alignment: stretch;
+        IconText {
+            accessible-role: none;
+            text: root.is-error ? Icons.error : "\u{E946}";
+            color: root.is-error ? Theme.fail : Palette.accent-background;
+        }
+        Text {
+            text: root.message;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if root.action != "": Button {
+            text: root.action;
+            height: 32px;
+            clicked => { root.action-clicked(); }
+        }
+        IconButton {
+            icon: Icons.close;
+            icon-size: 12px;
+            label: "关闭";
+            clicked => { root.closed(); }
+        }
+    }
+}
+
+component HomePage inherits Rectangle {
+    in property <bool> busy;
+    in property <string> current-file;
+    in property <string> stage-text;
+    in property <float> stage-progress;
+    in property <string> overall-text;
+    in property <bool> stopping;
+    in property <[string]> temp-passwords;
+    in property <[ResultRow]> results;
+    in property <string> summary-message;
+    in property <bool> summary-resume;
+    callback pick-files;
+    callback stop;
+    callback add-temp-password(string);
+    callback remove-temp-password(string);
+    callback resume;
+    callback close-summary;
+    callback open-result(ResultRow);
+    callback retry-with-password(ResultRow, string);
+    callback reextract(ResultRow);
+    callback open-extract-location(ResultRow);
+    callback open-source-location(ResultRow);
+    callback copy-text(string);
+
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-bottom: 16px;
+        spacing: 12px;
+
+        // 拖放区；处理中切换为进度
+        Rectangle {
+            height: 160px;
+            if !root.busy: Rectangle {
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: Theme.card;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    IconText {
+                        text: Icons.drop;
+                        font-size: 32px;
+                        color: Palette.accent-background;
+                    }
+                    Text {
+                        text: "拖入压缩包或文件夹";
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+        cross-axis-alignment: center;
+                        alignment: center;
+                        Button {
+                            text: "选择文件";
+                            clicked => { root.pick-files(); }
+                        }
+                    }
+                }
+            }
+            if root.busy: Card {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    alignment: center;
+                    HorizontalLayout {
+        cross-axis-alignment: center;
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 4px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: root.current-file;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            Secondary { text: root.stage-text; }
+                        }
+                        Button {
+                            text: root.stopping ? "停止中" : "停止";
+                            enabled: !root.stopping;
+                            clicked => { root.stop(); }
+                        }
+                    }
+                    ProgressIndicator {
+                        height: 4px;
+                        progress: root.stage-progress;
+                    }
+                    Secondary { text: root.overall-text; }
+                }
+            }
+        }
+
+        // 本次先试的密码：只在本次运行中有效，用上的会自动存进密码本
+        pw-input := LineEdit {
+            placeholder-text: "已知密码，回车添加";
+            accepted(text) => {
+                root.add-temp-password(text);
+                self.text = "";
+            }
+        }
+        if root.temp-passwords.length > 0: HorizontalLayout {
+        cross-axis-alignment: center;
+            spacing: 8px;
+            alignment: start;
+            for pw in root.temp-passwords: Rectangle {
+                height: 28px;
+                border-radius: 14px;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Palette.border;
+                HorizontalLayout {
+        cross-axis-alignment: center;
+                    padding-left: 12px;
+                    padding-right: 4px;
+                    spacing: 4px;
+                    Text {
+                        text: pw;
+                        vertical-alignment: center;
+                    }
+                    IconButton {
+                        width: 24px;
+                        height: 28px;
+                        icon: Icons.close;
+                        icon-size: 10px;
+                        label: "移除 " + pw;
+                        clicked => { root.remove-temp-password(pw); }
+                    }
+                }
+            }
+        }
+
+        Banner {
+            message: root.summary-message;
+            action: root.summary-resume ? "继续" : "";
+            action-clicked => { root.resume(); }
+            closed => { root.close-summary(); }
+        }
+
+        // 最近 50 条结果
+        ListView {
+            vertical-stretch: 1;
+            for row in root.results: Rectangle {
+                height: row.needs-password ? 96px : 56px;
+                background: row-ta.has-hover ? Theme.hover : transparent;
+                border-radius: 4px;
+                row-ta := TouchArea {
+                    double-clicked => { root.open-result(row); }
+                }
+                ContextMenuArea {
+                    Menu {
+                        MenuItem {
+                            title: "重新解压";
+                            activated => { root.reextract(row); }
+                        }
+                        MenuItem {
+                            title: "打开解压位置";
+                            enabled: row.extract-path != "";
+                            activated => { root.open-extract-location(row); }
+                        }
+                        MenuItem {
+                            title: "打开压缩包位置";
+                            activated => { root.open-source-location(row); }
+                        }
+                        MenuItem {
+                            title: "复制密码";
+                            enabled: row.password != "";
+                            activated => { root.copy-text(row.password); }
+                        }
+                        MenuItem {
+                            title: "复制路径";
+                            activated => { root.copy-text(row.file-path); }
+                        }
+                    }
+                    VerticalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 8px;
+                        HorizontalLayout {
+        cross-axis-alignment: center;
+                            spacing: 12px;
+                            IconText {
+                                width: 20px;
+                                text: row.state == 0 ? Icons.check : row.state == 1 ? Icons.warning : row.state == 2 ? Icons.lock : Icons.error;
+                                color: row.state == 0 ? Theme.success : row.state == 3 ? Theme.fail : Theme.warn;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: row.title;
+                                    overflow: elide;
+                                }
+                                Secondary { text: row.subtitle; }
+                            }
+                            if row.can-open: Button {
+                                text: "打开";
+                                clicked => { root.open-result(row); }
+                            }
+                        }
+                        // 没找到密码：就地输入，回车后重试本轮所有需要密码的文件
+                        if row.needs-password: LineEdit {
+                            placeholder-text: "输入密码，回车重试";
+                            accepted(text) => {
+                                if text != "" {
+                                    root.retry-with-password(row, text);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component SettingsPage inherits Rectangle {
+    in property <int> layout-index;
+    in property <bool> extract-nested;
+    in property <bool> filter-enabled;
+    in property <string> filter-rules;
+    in property <bool> watch-enabled;
+    in property <[string]> watch-folders;
+    in property <string> password-count;
+    in property <string> version;
+    callback layout-changed(int);
+    callback extract-nested-changed(bool);
+    callback filter-enabled-changed(bool);
+    callback filter-rules-changed(string);
+    callback watch-toggled(bool);
+    callback add-watch-folder;
+    callback remove-watch-folder(string);
+    callback open-passwords;
+    callback open-about;
+
+    ScrollView {
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-bottom: 16px;
+            spacing: 4px;
+            alignment: start;
+
+            Text { text: "解压"; font-weight: 600; height: 32px; vertical-alignment: center; }
+            Card {
+                height: 64px;
+                HorizontalLayout {
+        cross-axis-alignment: center;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    Text { text: "整理方式"; vertical-alignment: center; horizontal-stretch: 1; }
+                    ComboBox {
+                        min-width: 160px;
+                        model: ["保留文件夹结构", "全部放在一层"];
+                        current-index: root.layout-index;
+                        selected => { root.layout-changed(self.current-index); }
+                    }
+                }
+            }
+            Card {
+                height: 64px;
+                HorizontalLayout {
+        cross-axis-alignment: center;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    Text { text: "继续解压里面的压缩包"; vertical-alignment: center; horizontal-stretch: 1; }
+                    Switch {
+                        checked: root.extract-nested;
+                        toggled => { root.extract-nested-changed(self.checked); }
+                    }
+                }
+            }
+            Card {
+                VerticalLayout {
+                    HorizontalLayout {
+        cross-axis-alignment: center;
+                        height: 64px;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        Text { text: "跳过部分文件"; vertical-alignment: center; horizontal-stretch: 1; }
+                        Switch {
+                            checked: root.filter-enabled;
+                            toggled => { root.filter-enabled-changed(self.checked); }
+                        }
+                    }
+                    if root.filter-enabled: VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-bottom: 16px;
+                        spacing: 4px;
+                        TextEdit {
+                            height: 112px;
+                            text: root.filter-rules;
+                            wrap: no-wrap;
+                            edited(text) => { root.filter-rules-changed(text); }
+                        }
+                        Secondary { text: "每行一条，如 *.url"; }
+                    }
+                }
+            }
+
+            Text { text: "自动解压"; font-weight: 600; height: 40px; vertical-alignment: bottom; }
+            Card {
+                VerticalLayout {
+                    HorizontalLayout {
+        cross-axis-alignment: center;
+                        height: 64px;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: "监视文件夹"; }
+                            Secondary { text: "新文件下载或复制完成后自动解压"; }
+                        }
+                        Switch {
+                            checked: root.watch-enabled;
+                            toggled => { root.watch-toggled(self.checked); }
+                        }
+                    }
+                    if root.watch-enabled: VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 8px;
+                        padding-bottom: 12px;
+                        spacing: 4px;
+                        for f in root.watch-folders: HorizontalLayout {
+        cross-axis-alignment: center;
+                            height: 32px;
+                            Text { text: f; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                            IconButton {
+                                icon: Icons.close;
+                                icon-size: 12px;
+                                label: "移除";
+                                clicked => { root.remove-watch-folder(f); }
+                            }
+                        }
+                        HorizontalLayout {
+        cross-axis-alignment: center;
+                            alignment: start;
+                            Button {
+                                text: "添加文件夹";
+                                clicked => { root.add-watch-folder(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text { text: "其他"; font-weight: 600; height: 40px; vertical-alignment: bottom; }
+            for item[i] in [
+                { label: "密码本", value: root.password-count },
+                { label: "关于", value: root.version },
+            ]: Card {
+                height: 56px;
+                accessible-role: button;
+                accessible-label: item.label;
+                accessible-action-default => {
+                    if i == 0 { root.open-passwords(); } else { root.open-about(); }
+                }
+                background: link-ta.has-hover ? Theme.hover : Theme.card;
+                HorizontalLayout {
+        cross-axis-alignment: center;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 12px;
+                    Text { text: item.label; vertical-alignment: center; horizontal-stretch: 1; }
+                    Secondary { text: item.value; }
+                    IconText { text: Icons.chevron; font-size: 12px; color: Theme.secondary; }
+                }
+                link-ta := TouchArea {
+                    clicked => {
+                        if i == 0 { root.open-passwords(); } else { root.open-about(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component PasswordPage inherits Rectangle {
+    in property <[PasswordRow]> rows;
+    in property <string> count-text;
+    in property <int> selected-count;
+    in property <string> info-message;
+    in property <bool> info-error;
+    in property <bool> info-undo;
+    callback search-changed(string);
+    callback submit(string);
+    callback import;
+    callback export;
+    callback toggle(int);
+    callback delete-selected;
+    callback undo;
+    callback close-info;
+
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-bottom: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+        cross-axis-alignment: center;
+            spacing: 8px;
+            search := LineEdit {
+                placeholder-text: "搜索或添加，回车添加";
+                edited(text) => { root.search-changed(text); }
+                accepted(text) => {
+                    root.submit(text);
+                    self.text = "";
+                    root.search-changed("");
+                }
+            }
+            Button { text: "导入"; clicked => { root.import(); } }
+            Button { text: "导出"; clicked => { root.export(); } }
+        }
+        Banner {
+            message: root.info-message;
+            is-error: root.info-error;
+            action: root.info-undo ? "撤销" : "";
+            action-clicked => { root.undo(); }
+            closed => { root.close-info(); }
+        }
+        HorizontalLayout {
+        cross-axis-alignment: center;
+            height: 32px;
+            Secondary { text: root.count-text; horizontal-stretch: 1; }
+            if root.selected-count > 0: Button {
+                text: root.selected-count > 1 ? "删除 " + root.selected-count + " 个" : "删除";
+                clicked => { root.delete-selected(); }
+            }
+        }
+        fs := FocusScope {
+            vertical-stretch: 1;
+            key-pressed(event) => {
+                if event.text == Key.Delete {
+                    root.delete-selected();
+                    return accept;
+                }
+                reject
+            }
+            ListView {
+                for row[i] in root.rows: Rectangle {
+                    height: 36px;
+                    border-radius: 4px;
+                    background: row.selected ? Palette.selection-background : pw-ta.has-hover ? Theme.hover : transparent;
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        text: row.password;
+                        color: row.selected ? Palette.selection-foreground : Palette.foreground;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    pw-ta := TouchArea {
+                        clicked => {
+                            fs.focus();
+                            root.toggle(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component AboutPage inherits Rectangle {
+    in property <string> version;
+    in property <string> seven-zip-version;
+    callback open-data-folder;
+    callback open-url(string);
+
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-bottom: 16px;
+        spacing: 4px;
+        alignment: start;
+        Card {
+            height: 64px;
+            HorizontalLayout {
+        cross-axis-alignment: center;
+                padding-left: 16px;
+                padding-right: 16px;
+                Text { text: "BetterUnzip " + root.version; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+        }
+        Card {
+            height: 64px;
+            HorizontalLayout {
+        cross-axis-alignment: center;
+                padding-left: 16px;
+                padding-right: 16px;
+                Text { text: "7-Zip"; vertical-alignment: center; horizontal-stretch: 1; }
+                Secondary { text: root.seven-zip-version; }
+            }
+        }
+        Card {
+            height: 64px;
+            HorizontalLayout {
+        cross-axis-alignment: center;
+                padding-left: 16px;
+                padding-right: 16px;
+                Text { text: "数据文件夹"; vertical-alignment: center; horizontal-stretch: 1; }
+                Button {
+                    text: "打开";
+                    clicked => { root.open-data-folder(); }
+                }
+            }
+        }
+        Text { text: "致谢"; font-weight: 600; height: 40px; vertical-alignment: bottom; }
+        Card {
+            height: 64px;
+            HorizontalLayout {
+        cross-axis-alignment: center;
+                padding-left: 16px;
+                padding-right: 16px;
+                Text { text: "原项目"; vertical-alignment: center; horizontal-stretch: 1; }
+                Text {
+                    text: "PPJUST/OnlyUnzip";
+                    color: Palette.accent-background;
+                    vertical-alignment: center;
+                    accessible-role: button;
+                    accessible-action-default => { root.open-url("https://github.com/PPJUST/OnlyUnzip"); }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-url("https://github.com/PPJUST/OnlyUnzip"); }
+                    }
+                }
+            }
+        }
+        Card {
+            height: 64px;
+            HorizontalLayout {
+        cross-axis-alignment: center;
+                padding-left: 16px;
+                padding-right: 16px;
+                Text { text: "7-Zip"; vertical-alignment: center; horizontal-stretch: 1; }
+                Secondary { text: "© Igor Pavlov，GNU LGPL"; }
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "BetterUnzip";
+    icon: @image-url("../assets/app.png");
+    min-width: 420px;
+    min-height: 480px;
+    preferred-width: 520px;
+    preferred-height: 640px;
+    background: Palette.background;
+    default-font-size: 14px;
+
+    // 0 首页，1 设置，2 密码本，3 关于
+    in-out property <int> page: 0;
+    in property <bool> dragging;
+    in-out property <string> global-message;
+    in property <bool> global-error;
+
+    // 首页
+    in property <bool> busy;
+    in property <string> current-file;
+    in property <string> stage-text;
+    in property <float> stage-progress;
+    in property <string> overall-text;
+    in-out property <bool> stopping;
+    in property <[string]> temp-passwords;
+    in property <[ResultRow]> results;
+    in-out property <string> summary-message;
+    in-out property <bool> summary-resume;
+    callback pick-files;
+    callback stop;
+    callback add-temp-password(string);
+    callback remove-temp-password(string);
+    callback resume;
+    callback open-result(ResultRow);
+    callback retry-with-password(ResultRow, string);
+    callback reextract(ResultRow);
+    callback open-extract-location(ResultRow);
+    callback open-source-location(ResultRow);
+    callback copy-text(string);
+
+    // 设置
+    in property <int> layout-index;
+    in property <bool> extract-nested;
+    in property <bool> filter-enabled;
+    in property <string> filter-rules;
+    in property <bool> watch-enabled;
+    in property <[string]> watch-folders;
+    in property <string> password-count;
+    in property <string> version;
+    in property <string> seven-zip-version;
+    callback layout-changed(int);
+    callback extract-nested-changed(bool);
+    callback filter-enabled-changed(bool);
+    callback filter-rules-changed(string);
+    callback watch-toggled(bool);
+    callback add-watch-folder;
+    callback remove-watch-folder(string);
+    callback open-data-folder;
+    callback open-url(string);
+
+    // 密码本
+    in property <[PasswordRow]> password-rows;
+    in property <string> password-count-text;
+    in property <int> password-selected-count;
+    in-out property <string> password-info;
+    in property <bool> password-info-error;
+    in-out property <bool> password-info-undo;
+    callback password-page-opened;
+    callback password-search-changed(string);
+    callback password-submit(string);
+    callback password-import;
+    callback password-export;
+    callback password-toggle(int);
+    callback password-delete-selected;
+    callback password-undo;
+
+    callback navigate(int);
+    navigate(p) => {
+        root.page = p;
+        if p == 2 { root.password-page-opened(); }
+    }
+
+    VerticalLayout {
+        // 标题行：子页面左边是返回，首页右边是设置
+        HorizontalLayout {
+        cross-axis-alignment: center;
+            height: 48px;
+            padding-left: root.page == 0 ? 16px : 4px;
+            padding-right: 4px;
+            spacing: 4px;
+            if root.page != 0: IconButton {
+                icon: Icons.back;
+                label: "返回";
+                clicked => { root.navigate(root.page == 2 || root.page == 3 ? 1 : 0); }
+            }
+            Text {
+                text: root.page == 0 ? "BetterUnzip" : root.page == 1 ? "设置" : root.page == 2 ? "密码本" : "关于";
+                font-size: root.page == 0 ? 14px : 20px;
+                font-weight: root.page == 0 ? 400 : 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            if root.page == 0: IconButton {
+                icon: Icons.settings;
+                label: "设置";
+                clicked => { root.navigate(1); }
+            }
+        }
+        // 处理中在所有页面顶部显示进度条，点一下回到首页
+        Rectangle {
+            height: 2px;
+            if root.busy: ProgressIndicator {
+                indeterminate: true;
+            }
+            if root.busy: TouchArea { clicked => { root.navigate(0); } }
+        }
+        if root.global-message != "": Rectangle {
+            height: 60px;
+            Banner {
+                x: 16px;
+                y: 4px;
+                width: parent.width - 32px;
+                message: root.global-message;
+                is-error: root.global-error;
+                closed => { root.global-message = ""; }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            HomePage {
+                visible: root.page == 0;
+                busy: root.busy;
+                current-file: root.current-file;
+                stage-text: root.stage-text;
+                stage-progress: root.stage-progress;
+                overall-text: root.overall-text;
+                stopping: root.stopping;
+                temp-passwords: root.temp-passwords;
+                results: root.results;
+                summary-message: root.summary-message;
+                summary-resume: root.summary-resume;
+                pick-files => { root.pick-files(); }
+                stop => { root.stopping = true; root.stop(); }
+                add-temp-password(t) => { root.add-temp-password(t); }
+                remove-temp-password(t) => { root.remove-temp-password(t); }
+                resume => { root.resume(); }
+                close-summary => { root.summary-message = ""; root.summary-resume = false; }
+                open-result(r) => { root.open-result(r); }
+                retry-with-password(r, t) => { root.retry-with-password(r, t); }
+                reextract(r) => { root.reextract(r); }
+                open-extract-location(r) => { root.open-extract-location(r); }
+                open-source-location(r) => { root.open-source-location(r); }
+                copy-text(t) => { root.copy-text(t); }
+            }
+            SettingsPage {
+                visible: root.page == 1;
+                layout-index: root.layout-index;
+                extract-nested: root.extract-nested;
+                filter-enabled: root.filter-enabled;
+                filter-rules: root.filter-rules;
+                watch-enabled: root.watch-enabled;
+                watch-folders: root.watch-folders;
+                password-count: root.password-count;
+                version: root.version;
+                layout-changed(i) => { root.layout-changed(i); }
+                extract-nested-changed(v) => { root.extract-nested-changed(v); }
+                filter-enabled-changed(v) => { root.filter-enabled-changed(v); }
+                filter-rules-changed(t) => { root.filter-rules-changed(t); }
+                watch-toggled(v) => { root.watch-toggled(v); }
+                add-watch-folder => { root.add-watch-folder(); }
+                remove-watch-folder(f) => { root.remove-watch-folder(f); }
+                open-passwords => { root.navigate(2); }
+                open-about => { root.navigate(3); }
+            }
+            PasswordPage {
+                visible: root.page == 2;
+                rows: root.password-rows;
+                count-text: root.password-count-text;
+                selected-count: root.password-selected-count;
+                info-message: root.password-info;
+                info-error: root.password-info-error;
+                info-undo: root.password-info-undo;
+                search-changed(t) => { root.password-search-changed(t); }
+                submit(t) => { root.password-submit(t); }
+                import => { root.password-import(); }
+                export => { root.password-export(); }
+                toggle(i) => { root.password-toggle(i); }
+                delete-selected => { root.password-delete-selected(); }
+                undo => { root.password-undo(); }
+                close-info => { root.password-info = ""; root.password-info-undo = false; }
+            }
+            AboutPage {
+                visible: root.page == 3;
+                version: root.version;
+                seven-zip-version: root.seven-zip-version;
+                open-data-folder => { root.open-data-folder(); }
+                open-url(u) => { root.open-url(u); }
+            }
+        }
+    }
+
+    // 拖入时出现，任何页面都一样
+    if root.dragging: Rectangle {
+        background: Palette.background.with-alpha(0.85);
+        Rectangle {
+            x: 16px;
+            y: 56px;
+            width: parent.width - 32px;
+            height: parent.height - 72px;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.accent-background;
+            background: Palette.accent-background.with-alpha(0.15);
+            VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                IconText {
+                    text: Icons.drop;
+                    font-size: 32px;
+                    color: Palette.accent-background;
+                }
+                Text {
+                    text: root.busy ? "松开后排队解压" : "松开即解压";
+                    horizontal-alignment: center;
+                    font-weight: 600;
+                }
+            }
+        }
+    }
+}

@@ -1,8 +1,4 @@
-bin/
-obj/
-*.user
-.vs/
-*.suo
+/target/
 /artifacts/
 __pycache__/
 *.pyc

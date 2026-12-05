@@ -1,0 +1,428 @@
+//! 任务引擎：维护任务队列，逐个处理压缩文件。
+//! 任务进行中可以继续拖入，新文件排到队尾；递归解压的文件排到队首。
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+
+use crate::collector;
+use crate::fileops::{self, path_key};
+use crate::history::{HistoryRecord, HistoryStore};
+use crate::models::{ArchiveItem, ArchiveMode, ArchiveResult, ResultKind, ResultState, FAKE_PASSWORD};
+use crate::passwords::PasswordStore;
+use crate::processor;
+use crate::settings::SettingsStore;
+use crate::sevenzip::{SevenZip, Sink};
+
+const MAX_RECURSIVE_DEPTH: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskSource {
+    User,
+    CommandLine,
+    Watch,
+    Recursive,
+}
+
+/// 一轮任务（从开始到全部完成，含递归解压）的统计。
+#[derive(Clone, Debug, Default)]
+pub struct RunSummary {
+    pub success: usize,
+    pub fail: usize,
+    pub skip: usize,
+    pub stopped: bool,
+    pub elapsed: Duration,
+    /// 停止时还没处理完的路径，用来“继续”。
+    pub remaining: Vec<PathBuf>,
+    pub by_result: BTreeMap<String, usize>,
+}
+
+impl RunSummary {
+    pub fn total(&self) -> usize {
+        self.success + self.fail + self.skip
+    }
+}
+
+/// 引擎发出的事件，均在后台线程触发，界面需要自行切回界面线程。
+#[derive(Clone, Debug)]
+pub enum Event {
+    RunStarted,
+    /// 序号（从 1 开始），本批总数，文件。
+    ItemStarted { index: usize, total: usize, file: PathBuf },
+    Step(String),
+    PasswordProgress { done: usize, total: usize },
+    ExtractProgress(u32),
+    ItemFinished(Box<ArchiveItem>, ArchiveMode),
+    RunFinished(RunSummary),
+    /// 提示信息，例如没有需要处理的文件。
+    Notice(String),
+    Error(String),
+    /// 排队中的批次数。
+    QueueChanged(usize),
+}
+
+struct Batch {
+    paths: Vec<PathBuf>,
+    source: TaskSource,
+    depth: usize,
+    mode: ArchiveMode,
+}
+
+struct State {
+    queue: VecDeque<Batch>,
+    running: bool,
+    stop_now: Arc<AtomicBool>,
+    stop_after_current: bool,
+    summary: RunSummary,
+    run_start: Instant,
+}
+
+struct Inner {
+    settings: Arc<SettingsStore>,
+    passwords: Arc<PasswordStore>,
+    history: Arc<HistoryStore>,
+    dll: PathBuf,
+    seven_zip: Mutex<Option<Arc<SevenZip>>>,
+    events: Box<dyn Fn(Event) + Send + Sync>,
+    state: Mutex<State>,
+    touched: Mutex<Vec<(String, Instant)>>,
+    session_passwords: Mutex<Vec<String>>,
+    temp_passwords: Mutex<Vec<String>>,
+    last_password_progress: AtomicU64,
+    epoch: Instant,
+}
+
+impl Sink for Inner {
+    fn step(&self, text: &str) {
+        (self.events)(Event::Step(text.to_string()));
+    }
+
+    /// 试密码很快时每秒会有上千次进度，全部送到界面会拖慢界面线程；最多每 50 毫秒报告一次，最后一个总会报告。
+    fn password_progress(&self, done: usize, total: usize) {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        if done < total && now.saturating_sub(self.last_password_progress.load(Ordering::Relaxed)) < 50 {
+            return;
+        }
+        self.last_password_progress.store(now, Ordering::Relaxed);
+        (self.events)(Event::PasswordProgress { done, total });
+    }
+
+    fn extract_progress(&self, percent: u32) {
+        (self.events)(Event::ExtractProgress(percent));
+    }
+}
+
+/// 任务引擎，可以克隆后在多处使用。
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+impl Engine {
+    pub fn new(
+        settings: Arc<SettingsStore>,
+        passwords: Arc<PasswordStore>,
+        history: Arc<HistoryStore>,
+        dll: &Path,
+        events: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                settings,
+                passwords,
+                history,
+                dll: dll.to_path_buf(),
+                seven_zip: Mutex::new(None),
+                events: Box::new(events),
+                state: Mutex::new(State {
+                    queue: VecDeque::new(),
+                    running: false,
+                    stop_now: Arc::new(AtomicBool::new(false)),
+                    stop_after_current: false,
+                    summary: RunSummary::default(),
+                    run_start: Instant::now(),
+                }),
+                touched: Mutex::new(Vec::new()),
+                session_passwords: Mutex::new(Vec::new()),
+                temp_passwords: Mutex::new(Vec::new()),
+                last_password_progress: AtomicU64::new(0),
+                epoch: Instant::now(),
+            }),
+        }
+    }
+
+    /// 首页输入的密码，优先级仅次于本次运行中成功过的密码。
+    pub fn set_temp_passwords(&self, list: Vec<String>) {
+        *self.inner.temp_passwords.lock().unwrap() = list;
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.inner.state.lock().unwrap().running
+    }
+
+    pub fn queued_batches(&self) -> usize {
+        self.inner.state.lock().unwrap().queue.len()
+    }
+
+    pub fn enqueue(&self, paths: Vec<PathBuf>, source: TaskSource, mode: ArchiveMode) {
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| !p.as_os_str().is_empty()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let queued = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.queue.push_back(Batch { paths, source, depth: 0, mode });
+            self.ensure_worker(&mut st);
+            st.queue.len()
+        };
+        (self.inner.events)(Event::QueueChanged(queued));
+    }
+
+    /// 立即停止：中断当前的 7-Zip 调用，清空队列。正在解压的内容在临时文件夹里，会被删掉。
+    /// 没处理的文件记在本轮统计的 remaining 里，可以继续。
+    pub fn stop_now(&self) {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if !st.running {
+                return;
+            }
+            Self::keep_queued(&mut st);
+            st.stop_now.store(true, Ordering::SeqCst);
+        }
+        (self.inner.events)(Event::QueueChanged(0));
+    }
+
+    /// 当前文件处理完成后停止，其余同 stop_now。
+    pub fn stop_after_current(&self) {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if !st.running {
+                return;
+            }
+            Self::keep_queued(&mut st);
+            st.stop_after_current = true;
+        }
+        (self.inner.events)(Event::QueueChanged(0));
+    }
+
+    fn keep_queued(st: &mut State) {
+        let paths: Vec<PathBuf> = st.queue.drain(..).flat_map(|b| b.paths).collect();
+        st.summary.remaining.extend(paths);
+    }
+
+    /// 监视文件夹用：判断路径是否是本程序最近解压或移动产生的，避免重复处理。
+    pub fn is_recently_touched(&self, path: &Path) -> bool {
+        let mut touched = self.inner.touched.lock().unwrap();
+        touched.retain(|(_, t)| t.elapsed() < Duration::from_secs(300));
+        let key = path_key(path);
+        let sep = std::path::MAIN_SEPARATOR;
+        touched.iter().any(|(p, _)| key == *p || key.starts_with(&format!("{p}{sep}")))
+    }
+
+    fn touch(&self, path: &Path) {
+        self.inner.touched.lock().unwrap().push((path_key(path), Instant::now()));
+    }
+
+    fn ensure_worker(&self, st: &mut State) {
+        if st.running {
+            return;
+        }
+        st.running = true;
+        st.stop_now = Arc::new(AtomicBool::new(false));
+        st.stop_after_current = false;
+        st.summary = RunSummary::default();
+        st.run_start = Instant::now();
+        let me = self.clone();
+        std::thread::Builder::new().name("engine".into()).spawn(move || me.run_loop()).expect("无法创建后台线程");
+    }
+
+    fn run_loop(&self) {
+        (self.inner.events)(Event::RunStarted);
+        loop {
+            let (batch, queued) = {
+                let mut st = self.inner.state.lock().unwrap();
+                if st.stop_after_current || st.stop_now.load(Ordering::SeqCst) {
+                    break;
+                }
+                match st.queue.pop_front() {
+                    Some(b) => (b, st.queue.len()),
+                    None => break,
+                }
+            };
+            (self.inner.events)(Event::QueueChanged(queued));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.process_batch(batch)));
+            if let Err(e) = r {
+                let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
+                (self.inner.events)(Event::Error(format!("处理出错：{msg}")));
+            }
+        }
+        let finished = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.summary.stopped = st.stop_now.load(Ordering::SeqCst) || st.stop_after_current;
+            st.summary.elapsed = st.run_start.elapsed();
+            st.running = false;
+            std::mem::take(&mut st.summary)
+        };
+        (self.inner.events)(Event::RunFinished(finished));
+        // 停止后用户又拖入了新文件：开始新的一轮
+        let mut st = self.inner.state.lock().unwrap();
+        if !st.queue.is_empty() {
+            self.ensure_worker(&mut st);
+        }
+    }
+
+    fn seven_zip(&self) -> Option<Arc<SevenZip>> {
+        let mut sz = self.inner.seven_zip.lock().unwrap();
+        if sz.is_none() {
+            *sz = SevenZip::load(&self.inner.dll).map(Arc::new);
+        }
+        sz.clone()
+    }
+
+    fn stopping(&self) -> bool {
+        let st = self.inner.state.lock().unwrap();
+        st.stop_now.load(Ordering::SeqCst) || st.stop_after_current
+    }
+
+    fn keep_remaining(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.inner.state.lock().unwrap().summary.remaining.extend(paths);
+    }
+
+    fn process_batch(&self, batch: Batch) {
+        let mut s = self.inner.settings.snapshot();
+        let mode = batch.mode;
+        let Some(sz) = self.seven_zip() else {
+            (self.inner.events)(Event::Notice("找不到 7-Zip，请重新下载 BetterUnzip".into()));
+            return;
+        };
+        let stop = self.inner.state.lock().unwrap().stop_now.clone();
+        let sink: Arc<dyn Sink> = self.inner.clone();
+        sink.step("准备");
+        let files = collector::expand_paths(&batch.paths);
+        let archives: Vec<PathBuf> = files.into_iter().filter(|f| collector::is_archive(f)).collect();
+        let items = collector::group(&archives);
+        if items.is_empty() {
+            if matches!(batch.source, TaskSource::User | TaskSource::CommandLine) {
+                (self.inner.events)(Event::Notice("没有找到压缩包".into()));
+            }
+            return;
+        }
+        if mode == ArchiveMode::Test {
+            s.extract_nested = false;
+        }
+
+        let mut for_recursion = Vec::new();
+        let total = items.len();
+        for (i, mut item) in items.into_iter().enumerate() {
+            if self.stopping() {
+                // 这个和后面的都没处理
+                self.keep_remaining(std::iter::once(item.file_path.clone()));
+                continue;
+            }
+            (self.inner.events)(Event::ItemStarted { index: i + 1, total, file: item.file_path.clone() });
+            let candidates = self.build_candidates();
+            let p = processor::process(&sz, &item, &candidates, &s, mode, &stop, &sink);
+            item.result = p.result;
+            item.extract_path = p.main.clone();
+            if let Some(m) = &p.main {
+                self.touch(m);
+            }
+            // 解压时已经认出了哪些是压缩包，递归时只处理它们，不再把解出的每个文件都打开看一遍
+            if item.result.is_success() && mode == ArchiveMode::Extract {
+                for_recursion.extend(p.nested);
+            }
+            // 停止时被打断的这个文件也算没处理完
+            if item.result.kind == ResultKind::UserStopped {
+                self.keep_remaining(std::iter::once(item.file_path.clone()));
+            }
+            Self::post_process(&mut item, mode);
+            self.finish(item, mode);
+        }
+
+        if mode != ArchiveMode::Extract || !s.extract_nested || for_recursion.is_empty() || batch.depth >= MAX_RECURSIVE_DEPTH {
+            return;
+        }
+        if self.stopping() {
+            self.keep_remaining(for_recursion);
+        } else {
+            self.inner.state.lock().unwrap().queue.push_front(Batch {
+                paths: for_recursion,
+                source: TaskSource::Recursive,
+                depth: batch.depth + 1,
+                mode: ArchiveMode::Extract,
+            });
+        }
+    }
+
+    /// 候选密码顺序：本次运行中成功过的 → 首页输入的 → 密码本（使用次数多的在前）。
+    fn build_candidates(&self) -> Vec<String> {
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(FAKE_PASSWORD.to_string());
+        seen.insert(String::new());
+        let session = self.inner.session_passwords.lock().unwrap().clone();
+        let temp = self.inner.temp_passwords.lock().unwrap().clone();
+        for pw in session.into_iter().chain(temp).chain(self.inner.passwords.ordered()) {
+            if seen.insert(pw.clone()) {
+                result.push(pw);
+            }
+        }
+        result
+    }
+
+    /// 解压成功后把压缩包移到回收站；失败时不动。
+    /// 网络位置和 U 盘没有回收站，系统会直接永久删除，这时保留压缩包并说明。
+    fn post_process(item: &mut ArchiveItem, mode: ArchiveMode) {
+        if mode != ArchiveMode::Extract || !item.result.is_success() {
+            return;
+        }
+        if !fileops::has_recycle_bin(&item.file_path) {
+            item.notes.push("这个位置没有回收站，压缩包已保留".into());
+            return;
+        }
+        match fileops::delete_to_recycle_bin(&item.members) {
+            Ok(()) => item.source_recycled = true,
+            Err(e) => item.notes.push(format!("压缩包没能移到回收站：{e}")),
+        }
+    }
+
+    fn finish(&self, mut item: ArchiveItem, mode: ArchiveMode) {
+        item.finished_at = Some(Local::now());
+        let r = item.result.clone();
+        // 停止时被打断的文件不算失败，它记在“剩下的”里，可以继续
+        if r.kind != ResultKind::UserStopped {
+            let mut st = self.inner.state.lock().unwrap();
+            match r.state() {
+                ResultState::Success => st.summary.success += 1,
+                ResultState::Fail => st.summary.fail += 1,
+                ResultState::Skip => st.summary.skip += 1,
+            }
+            let key = if r.kind == ResultKind::Skip { "跳过".to_string() } else { r.text() };
+            *st.summary.by_result.entry(key).or_default() += 1;
+        }
+        if r.is_success() {
+            if let Some(pw) = r.password.as_ref().filter(|p| *p != FAKE_PASSWORD) {
+                {
+                    let mut session = self.inner.session_passwords.lock().unwrap();
+                    session.retain(|p| p != pw);
+                    session.insert(0, pw.clone());
+                }
+                // 用上的密码都存进密码本，包括首页临时输入的密码
+                self.inner.passwords.increase_use_count(std::slice::from_ref(pw));
+            }
+        }
+        if r.kind != ResultKind::UserStopped {
+            self.inner.history.add(HistoryRecord::from_item(&item, mode));
+        }
+        (self.inner.events)(Event::ItemFinished(Box::new(item), mode));
+    }
+}
+
+/// 结果显示用：失败的文件是否可以输入密码重试。
+pub fn needs_password(r: &ArchiveResult) -> bool {
+    r.kind == ResultKind::WrongPassword
+}

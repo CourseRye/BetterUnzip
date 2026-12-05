@@ -1,14 +1,14 @@
 # BetterUnzip
 
-存储密码、自动测试密码并解压的小工具，通过调用 7-Zip 实现。前身是 OnlyUnzip，本仓库是 [PPJUST/OnlyUnzip](https://github.com/PPJUST/OnlyUnzip) 的 C# 重写版，界面使用 WinUI 3。
+存储密码、自动测试密码并解压的小工具，通过调用 7-Zip 实现。前身是 OnlyUnzip，本仓库是 [PPJUST/OnlyUnzip](https://github.com/PPJUST/OnlyUnzip) 的重写版。1.0.0 起用 Rust 编写，界面使用 Slint；0.x 是 C# + WinUI 3 版本。
 
 ## 1.0 下载与运行
 
 1. 在仓库的 Releases 页面下载最新版本的 `BetterUnzip-win-x64.zip`。代码合并到 main 后会自动编译并发布，版本号取自界面项目的 Version。
-2. 解压后直接运行 `BetterUnzip.exe`，不需要安装，自带 7-Zip 和运行库。
+2. 解压后直接运行 `BetterUnzip.exe`，不需要安装，自带 7-Zip（`7-Zip/7z.dll`）。
 3. 程序数据保存在程序目录的 `data` 文件夹；程序目录不可写时，改存到 `%LOCALAPPDATA%\BetterUnzip`。
-4. 自动更新：0.6.0 起，程序在后台下载新版本，关闭窗口时自动替换，下次打开就是新版，设置和密码本都会保留。0.7.0 起只下载改动过的文件，运行库没变时通常不到 2 MB。想马上使用新版，在“设置 > 关于”里点“立即重启”。程序放在 Program Files 等不能写入的位置时，“关于”里会提示去下载。
-5. 手动更新：关掉程序，把新版压缩包解压到原来的文件夹并覆盖，`data` 文件夹不受影响。
+4. 更新：关掉程序，把新版压缩包解压到原来的文件夹并覆盖，`data` 文件夹不受影响。1.0.0 起不再自动更新。
+5. 从 0.x 升级：密码本 `data/passwords.json` 直接沿用；设置和历史记录从头开始。覆盖后可以删掉旧版留下的其他文件，只需保留 `BetterUnzip.exe`、`7-Zip` 和 `data`。
 
 ## 2.0 使用方法
 
@@ -18,7 +18,7 @@
 4. 没找到密码时，在那一行输入密码按回车，本轮所有需要密码的文件会一起重试。
 5. 停止后可以点“继续”。
 6. 首页列出最近 50 条结果，右键可以重新解压、打开位置、复制密码。
-7. 密码本和关于在右上角的“设置”里。旧版的密码本 `password.pkl` 可以在“设置 > 密码本”里点“导入”，连同使用次数一起导入。
+7. 密码本和关于在右上角的“设置”里。密码本可以导入 txt（每行一个）、ini（各节名）和本程序的 json 密码本，也可以导出为 txt。
 
 ## 3.0 功能
 
@@ -29,10 +29,10 @@
 5. 解压出的压缩包继续解压，最多 10 层，默认开启。
 6. 解压时跳过部分文件，规则预填 `*.txt`、`*.html`，默认关闭。
 7. 监视文件夹：可以同时监视多个文件夹（选择时按住 Ctrl 多选），包括其中各级子文件夹，新文件下载或复制完成后自动解压。
-8. 试密码和解压都在程序内部调用 7z.dll 完成，不再每个密码启动一次 7z.exe；分卷（`.7z.001`、`.zip.001`、`.part1.rar`、`.z01`）也一样。并行试密码，文件名加密的压缩包只解密文件头。按每个文件的加密标记选择测试对象，不会把加密与未加密混合的 zip 误报为无密码。
+8. 试密码和解压都在程序内部调用 7z.dll 完成，支持 7-Zip 能处理的全部格式，包括分卷（`.7z.001`、`.zip.001`、`.part1.rar`、`.z01`）和 tar.gz 这类双层格式。并行试密码，文件名加密的压缩包只解密文件头。按每个文件的加密标记选择测试对象，不会把加密与未加密混合的 zip 误报为无密码。
 9. 7z 密钥缓存：7z 每试一个密码要算几毫秒的密钥，算过的密钥保存在 `data/7z-keys.txt`，以后任何 7z 压缩包再试同一个密码只需几微秒。
 10. zip 文件名编码自动识别，支持 GBK、Shift-JIS 和未加标志的 UTF-8。
-11. 使用自带的 7-Zip；系统里装了更新版本的 7-Zip 时自动改用装的那个。升级自带版本只需替换 `7-Zip` 文件夹里的 `7z.exe` 和 `7z.dll`。
+11. 使用自带的 7-Zip。升级自带版本只需替换 `7-Zip` 文件夹里的 `7z.dll`。
 
 ## 4.0 修复的旧版问题
 
@@ -44,10 +44,11 @@
 
 ## 5.0 开发
 
-1. `src/OnlyUnzip.Core`：核心逻辑，不依赖任何 NuGet 包，可在 Linux 上编译和测试。
-2. `src/OnlyUnzip.App`：WinUI 3 界面，需要在 Windows 上编译。
-3. `tests/OnlyUnzip.Core.Tests`：测试程序，运行方式为 `dotnet run --project tests/OnlyUnzip.Core.Tests -- 7-Zip/7z.exe`。
-4. `test-assets`：旧版自带的测试压缩包；`legacy-python`：旧版源码，仅供参考。
+1. `crates/core`：核心逻辑（找密码、解压、整理、任务队列），界面无关。调用 7z.dll 的部分只在 Windows 上编译，其余在任何系统上都能编译和测试。
+2. `crates/app`：Slint 界面，`ui/app.slint` 是界面，`src/main.rs` 把界面和核心连起来。
+3. 测试：`cargo test -p bu-core`。需要 7z.dll 的测试（`crates/core/tests/windows.rs`）只在 Windows 上运行，测试用的压缩包由仓库里的 `7-Zip/7z.exe` 生成；程序本身只用 7z.dll。
+4. 编译：`cargo build -p betterunzip --release`，产物是 `target/release/BetterUnzip.exe`，再放上 `7-Zip/7z.dll` 即可运行。
+5. `test-assets`：旧版自带的测试压缩包；`legacy-python`：旧版源码，仅供参考。
 
 ## 6.0 许可
 
