@@ -1,0 +1,1186 @@
+//! 7z.dll 的 COM 接口。7-Zip 的接口是普通的 IUnknown 虚表，这里手写需要的部分：
+//! 调用 7z.dll 的 IInArchive / ISetProperties，以及交给 7z.dll 的读写流和回调。
+
+#![allow(clippy::missing_safety_doc)]
+
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::mem::offset_of;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::{op, ReadSeek, Sink, Source};
+use crate::models::{ArchiveResult, ResultKind, FAKE_PASSWORD};
+use crate::naming::{self, Signature};
+
+type HRESULT = i32;
+const S_OK: HRESULT = 0;
+const S_FALSE: HRESULT = 1;
+const E_NOINTERFACE: HRESULT = 0x8000_4002u32 as i32;
+const E_ABORT: HRESULT = 0x8000_4004u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005u32 as i32;
+const E_INVALIDARG: HRESULT = 0x8007_0057u32 as i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+const fn iid(group: u8, id: u8) -> Guid {
+    Guid { d1: 0x2317_0F69, d2: 0x40C1, d3: 0x278A, d4: [0, 0, 0, group, 0, id, 0, 0] }
+}
+
+const fn clsid(format: u8) -> Guid {
+    Guid { d1: 0x2317_0F69, d2: 0x40C1, d3: 0x278A, d4: [0x10, 0, 0, 1, 0x10, format, 0, 0] }
+}
+
+const IID_IUNKNOWN: Guid = Guid { d1: 0, d2: 0, d3: 0, d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
+const IID_SEQ_IN: Guid = iid(3, 0x01);
+const IID_SEQ_OUT: Guid = iid(3, 0x02);
+const IID_IN_STREAM: Guid = iid(3, 0x03);
+const IID_PROGRESS: Guid = iid(0, 0x05);
+const IID_CRYPTO_PASSWORD: Guid = iid(5, 0x10);
+const IID_SET_PROPERTIES: Guid = iid(6, 0x03);
+const IID_OPEN_CALLBACK: Guid = iid(6, 0x10);
+const IID_EXTRACT_CALLBACK: Guid = iid(6, 0x20);
+const IID_OPEN_VOLUME_CALLBACK: Guid = iid(6, 0x30);
+const IID_IN_ARCHIVE: Guid = iid(6, 0x60);
+
+const KPID_PATH: u32 = 3;
+const KPID_NAME: u32 = 4;
+const KPID_IS_DIR: u32 = 6;
+const KPID_SIZE: u32 = 7;
+const KPID_ATTRIB: u32 = 9;
+const KPID_MTIME: u32 = 12;
+const KPID_ENCRYPTED: u32 = 15;
+const KPID_DICTIONARY_SIZE: u32 = 18;
+const KPID_METHOD: u32 = 22;
+const KPID_POSIX_ATTRIB: u32 = 53;
+
+const VT_BOOL: u16 = 11;
+const VT_BSTR: u16 = 8;
+const VT_UI4: u16 = 19;
+const VT_UI8: u16 = 21;
+const VT_FILETIME: u16 = 64;
+
+#[repr(C)]
+#[derive(Default)]
+struct PropVariant {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    val: u64,
+    val2: u64,
+}
+
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysAllocStringLen(p: *const u16, len: u32) -> *mut u16;
+    fn SysStringLen(p: *const u16) -> u32;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn PropVariantClear(p: *mut PropVariant) -> HRESULT;
+}
+
+fn bstr(s: &str) -> *mut u16 {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    unsafe { SysAllocStringLen(w.as_ptr(), w.len() as u32) }
+}
+
+fn wide(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub type CreateObjectFn = unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> HRESULT;
+
+pub fn load(dll: &Path) -> Option<CreateObjectFn> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    if !dll.is_file() {
+        return None;
+    }
+    unsafe {
+        let lib = LoadLibraryW(wide(dll).as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        let f = GetProcAddress(lib, c"CreateObject".as_ptr() as *const u8)?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateObjectFn>(f))
+    }
+}
+
+pub fn file_version(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
+    let w = wide(path);
+    unsafe {
+        let size = GetFileVersionInfoSizeW(w.as_ptr(), null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(w.as_ptr(), 0, size, buf.as_mut_ptr() as *mut c_void) == 0 {
+            return None;
+        }
+        let mut info: *mut c_void = null_mut();
+        let mut len = 0u32;
+        let root: Vec<u16> = "\\".encode_utf16().chain(std::iter::once(0)).collect();
+        if VerQueryValueW(buf.as_ptr() as *const c_void, root.as_ptr(), &mut info, &mut len) == 0 || info.is_null() {
+            return None;
+        }
+        let fixed = &*(info as *const VS_FIXEDFILEINFO);
+        Some(format!("{}.{:02}", fixed.dwFileVersionMS >> 16, fixed.dwFileVersionMS & 0xFFFF))
+    }
+}
+
+// ---------- 调用 7z.dll 的接口 ----------
+
+#[repr(C)]
+struct UnknownVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+struct InArchiveVtbl {
+    base: UnknownVtbl,
+    open: unsafe extern "system" fn(*mut c_void, *mut c_void, *const u64, *mut c_void) -> HRESULT,
+    close: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    get_number_of_items: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    get_property: unsafe extern "system" fn(*mut c_void, u32, u32, *mut PropVariant) -> HRESULT,
+    extract: unsafe extern "system" fn(*mut c_void, *const u32, u32, i32, *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct SetPropertiesVtbl {
+    base: UnknownVtbl,
+    set_properties: unsafe extern "system" fn(*mut c_void, *const *const u16, *const PropVariant, u32) -> HRESULT,
+}
+
+unsafe fn vtbl<'a, T>(obj: *mut c_void) -> &'a T {
+    &**(obj as *mut *const T)
+}
+
+unsafe fn release(obj: *mut c_void) {
+    if !obj.is_null() {
+        (vtbl::<UnknownVtbl>(obj).release)(obj);
+    }
+}
+
+// ---------- 交给 7z.dll 的对象 ----------
+
+/// 有引用计数的 COM 对象。interface 返回支持的接口指针（指向对象里对应虚表字段的地址）。
+trait ComObject: Sized {
+    fn refs(&self) -> &AtomicU32;
+    fn interface(&self, iid: &Guid) -> Option<*mut c_void>;
+}
+
+unsafe fn base<T>(this: *mut c_void, offset: usize) -> *mut T {
+    (this as *mut u8).sub(offset) as *mut T
+}
+
+unsafe extern "system" fn qi<T: ComObject, const OFF: usize>(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    let obj = &*base::<T>(this, OFF);
+    match obj.interface(&*iid) {
+        Some(p) => {
+            obj.refs().fetch_add(1, Ordering::SeqCst);
+            *out = p;
+            S_OK
+        }
+        None => {
+            *out = null_mut();
+            E_NOINTERFACE
+        }
+    }
+}
+
+unsafe extern "system" fn add_ref<T: ComObject, const OFF: usize>(this: *mut c_void) -> u32 {
+    (*base::<T>(this, OFF)).refs().fetch_add(1, Ordering::SeqCst) + 1
+}
+
+unsafe extern "system" fn release_obj<T: ComObject, const OFF: usize>(this: *mut c_void) -> u32 {
+    let p = base::<T>(this, OFF);
+    let n = (*p).refs().fetch_sub(1, Ordering::SeqCst) - 1;
+    if n == 0 {
+        drop(Box::from_raw(p));
+    }
+    n
+}
+
+const fn unknown<T: ComObject, const OFF: usize>() -> UnknownVtbl {
+    UnknownVtbl { query_interface: qi::<T, OFF>, add_ref: add_ref::<T, OFF>, release: release_obj::<T, OFF> }
+}
+
+fn into_com<T>(obj: T) -> *mut T {
+    Box::into_raw(Box::new(obj))
+}
+
+// ----- 读文件：IInStream -----
+
+#[repr(C)]
+struct InStreamVtbl {
+    base: UnknownVtbl,
+    read: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32) -> HRESULT,
+    seek: unsafe extern "system" fn(*mut c_void, i64, u32, *mut u64) -> HRESULT,
+}
+
+#[repr(C)]
+struct InStream {
+    vtbl: *const InStreamVtbl,
+    refs: AtomicU32,
+    inner: Mutex<Box<dyn ReadSeek>>,
+}
+
+impl ComObject for InStream {
+    fn refs(&self) -> &AtomicU32 {
+        &self.refs
+    }
+    fn interface(&self, iid: &Guid) -> Option<*mut c_void> {
+        [IID_IUNKNOWN, IID_SEQ_IN, IID_IN_STREAM].contains(iid).then_some(self as *const _ as *mut c_void)
+    }
+}
+
+static IN_STREAM_VTBL: InStreamVtbl = InStreamVtbl { base: unknown::<InStream, 0>(), read: in_read, seek: in_seek };
+
+unsafe extern "system" fn in_read(this: *mut c_void, data: *mut c_void, size: u32, processed: *mut u32) -> HRESULT {
+    let s = &*(this as *mut InStream);
+    let buf = std::slice::from_raw_parts_mut(data as *mut u8, size as usize);
+    let mut r = s.inner.lock().unwrap();
+    let mut total = 0usize;
+    let mut hr = S_OK;
+    while total < buf.len() {
+        match r.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                hr = E_FAIL;
+                break;
+            }
+        }
+    }
+    if !processed.is_null() {
+        *processed = total as u32;
+    }
+    hr
+}
+
+unsafe extern "system" fn in_seek(this: *mut c_void, offset: i64, origin: u32, new_pos: *mut u64) -> HRESULT {
+    let s = &*(this as *mut InStream);
+    let pos = match origin {
+        0 => SeekFrom::Start(offset.max(0) as u64),
+        1 => SeekFrom::Current(offset),
+        2 => SeekFrom::End(offset),
+        _ => return E_INVALIDARG,
+    };
+    if origin == 0 && offset < 0 {
+        return E_INVALIDARG;
+    }
+    match s.inner.lock().unwrap().seek(pos) {
+        Ok(p) => {
+            if !new_pos.is_null() {
+                *new_pos = p;
+            }
+            S_OK
+        }
+        Err(_) => E_INVALIDARG,
+    }
+}
+
+fn new_in_stream(r: Box<dyn ReadSeek>) -> *mut c_void {
+    into_com(InStream { vtbl: &IN_STREAM_VTBL, refs: AtomicU32::new(1), inner: Mutex::new(r) }) as *mut c_void
+}
+
+// ----- 写文件：ISequentialOutStream -----
+
+#[repr(C)]
+struct OutStreamVtbl {
+    base: UnknownVtbl,
+    write: unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32) -> HRESULT,
+}
+
+const HEAD_SIZE: usize = 512;
+
+struct OutState {
+    file: Option<BufWriter<File>>,
+    /// 需要判断是不是压缩包时，留下文件开头的字节。
+    head: Option<Vec<u8>>,
+    error: Option<String>,
+}
+
+#[repr(C)]
+struct OutStream {
+    vtbl: *const OutStreamVtbl,
+    refs: AtomicU32,
+    state: Mutex<OutState>,
+}
+
+impl ComObject for OutStream {
+    fn refs(&self) -> &AtomicU32 {
+        &self.refs
+    }
+    fn interface(&self, iid: &Guid) -> Option<*mut c_void> {
+        [IID_IUNKNOWN, IID_SEQ_OUT].contains(iid).then_some(self as *const _ as *mut c_void)
+    }
+}
+
+static OUT_STREAM_VTBL: OutStreamVtbl = OutStreamVtbl { base: unknown::<OutStream, 0>(), write: out_write };
+
+unsafe extern "system" fn out_write(this: *mut c_void, data: *const c_void, size: u32, processed: *mut u32) -> HRESULT {
+    let s = &*(this as *mut OutStream);
+    let buf = std::slice::from_raw_parts(data as *const u8, size as usize);
+    let mut st = s.state.lock().unwrap();
+    if let Some(head) = st.head.as_mut() {
+        if head.len() < HEAD_SIZE {
+            let keep = buf.len().min(HEAD_SIZE - head.len());
+            head.extend_from_slice(&buf[..keep]);
+        }
+    }
+    let result = match st.file.as_mut() {
+        Some(f) => f.write_all(buf),
+        None => Err(std::io::Error::other("文件已关闭")),
+    };
+    match result {
+        Ok(()) => {
+            if !processed.is_null() {
+                *processed = size;
+            }
+            S_OK
+        }
+        Err(e) => {
+            st.error.get_or_insert(e.to_string());
+            if !processed.is_null() {
+                *processed = 0;
+            }
+            E_FAIL
+        }
+    }
+}
+
+impl OutState {
+    /// 写完后设置修改时间和属性（只读、隐藏、系统），一次系统调用，失败不影响解压结果。然后关闭文件。
+    fn finish(&mut self, mtime: Option<u64>, extra_attrs: u32) {
+        let Some(mut f) = self.file.take() else { return };
+        if let Err(e) = f.flush() {
+            self.error.get_or_insert(e.to_string());
+            return;
+        }
+        let Ok(file) = f.into_inner() else { return };
+        if mtime.is_some() || extra_attrs != 0 {
+            set_basic_info(&file, mtime, extra_attrs);
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(mut f) = self.file.take() {
+            if let Err(e) = f.flush() {
+                self.error.get_or_insert(e.to_string());
+            }
+        }
+    }
+
+    fn looks_like_archive(&self) -> bool {
+        self.head.as_ref().is_some_and(|h| naming::detect(h) != Signature::None)
+    }
+}
+
+/// 要设置的只读、隐藏、系统属性。带 Unix 权限的（tar 等），没有任何写权限时算只读，与 7-Zip 相同。
+fn windows_attrs(a: u32) -> u32 {
+    let mut r = a & 0x7;
+    if a & 0x8000 != 0 && (a >> 16) & 0o222 == 0 {
+        r |= 0x1;
+    }
+    r
+}
+
+fn set_basic_info(file: &File, mtime: Option<u64>, extra_attrs: u32) {
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, SetFileInformationByHandle, FILE_BASIC_INFO};
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: mtime.unwrap_or(0) as i64,
+        ChangeTime: 0,
+        // 0 表示不改；要改时保留新文件默认的“存档”属性
+        FileAttributes: if extra_attrs != 0 { 0x20 | extra_attrs } else { 0 },
+    };
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileBasicInfo,
+            &info as *const _ as *const c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        );
+    }
+}
+
+// ----- 打开时的回调：要密码、要后面的分卷 -----
+
+#[repr(C)]
+struct OpenCallbackVtbl {
+    base: UnknownVtbl,
+    set_total: unsafe extern "system" fn(*mut c_void, *const u64, *const u64) -> HRESULT,
+    set_completed: unsafe extern "system" fn(*mut c_void, *const u64, *const u64) -> HRESULT,
+}
+
+#[repr(C)]
+struct PasswordVtbl {
+    base: UnknownVtbl,
+    get_password: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HRESULT,
+}
+
+#[repr(C)]
+struct VolumeVtbl {
+    base: UnknownVtbl,
+    get_property: unsafe extern "system" fn(*mut c_void, u32, *mut PropVariant) -> HRESULT,
+    get_stream: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct OpenCallback {
+    vtbl: *const OpenCallbackVtbl,
+    pw_vtbl: *const PasswordVtbl,
+    vol_vtbl: *const VolumeVtbl,
+    refs: AtomicU32,
+    password: Option<String>,
+    first: PathBuf,
+    asked: AtomicBool,
+}
+
+impl ComObject for OpenCallback {
+    fn refs(&self) -> &AtomicU32 {
+        &self.refs
+    }
+    fn interface(&self, iid: &Guid) -> Option<*mut c_void> {
+        if *iid == IID_IUNKNOWN || *iid == IID_OPEN_CALLBACK {
+            Some(&self.vtbl as *const _ as *mut c_void)
+        } else if *iid == IID_CRYPTO_PASSWORD {
+            Some(&self.pw_vtbl as *const _ as *mut c_void)
+        } else if *iid == IID_OPEN_VOLUME_CALLBACK {
+            Some(&self.vol_vtbl as *const _ as *mut c_void)
+        } else {
+            None
+        }
+    }
+}
+
+const OC_PW: usize = offset_of!(OpenCallback, pw_vtbl);
+const OC_VOL: usize = offset_of!(OpenCallback, vol_vtbl);
+
+static OPEN_CB_VTBL: OpenCallbackVtbl =
+    OpenCallbackVtbl { base: unknown::<OpenCallback, 0>(), set_total: open_set, set_completed: open_set };
+static OPEN_PW_VTBL: PasswordVtbl = PasswordVtbl { base: unknown::<OpenCallback, OC_PW>(), get_password: open_password };
+static OPEN_VOL_VTBL: VolumeVtbl =
+    VolumeVtbl { base: unknown::<OpenCallback, OC_VOL>(), get_property: open_vol_property, get_stream: open_vol_stream };
+
+unsafe extern "system" fn open_set(_: *mut c_void, _: *const u64, _: *const u64) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn open_password(this: *mut c_void, out: *mut *mut u16) -> HRESULT {
+    let cb = &*base::<OpenCallback>(this, OC_PW);
+    cb.asked.store(true, Ordering::SeqCst);
+    match &cb.password {
+        Some(p) => {
+            *out = bstr(p);
+            S_OK
+        }
+        None => {
+            *out = null_mut();
+            E_ABORT
+        }
+    }
+}
+
+/// 7-Zip 问首卷的文件名，用来推算后面各卷的名字。
+unsafe extern "system" fn open_vol_property(this: *mut c_void, prop: u32, value: *mut PropVariant) -> HRESULT {
+    let cb = &*base::<OpenCallback>(this, OC_VOL);
+    if prop == KPID_NAME && !value.is_null() {
+        let name = cb.first.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        *value = PropVariant { vt: VT_BSTR, val: bstr(&name) as u64, ..Default::default() };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn open_vol_stream(this: *mut c_void, name: *const u16, out: *mut *mut c_void) -> HRESULT {
+    let cb = &*base::<OpenCallback>(this, OC_VOL);
+    if !out.is_null() {
+        *out = null_mut();
+    }
+    let mut len = 0;
+    while *name.add(len) != 0 {
+        len += 1;
+    }
+    let name = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+    let p = Path::new(&name);
+    let path = if p.is_absolute() { p.to_path_buf() } else { cb.first.parent().unwrap_or(Path::new("")).join(p) };
+    match File::open(&path) {
+        Ok(f) if path.is_file() => {
+            *out = new_in_stream(Box::new(BufReader::with_capacity(1 << 16, f)));
+            S_OK
+        }
+        _ => S_FALSE,
+    }
+}
+
+// ----- 解压和测试时的回调 -----
+
+#[repr(C)]
+struct ExtractCallbackVtbl {
+    base: UnknownVtbl,
+    set_total: unsafe extern "system" fn(*mut c_void, u64) -> HRESULT,
+    set_completed: unsafe extern "system" fn(*mut c_void, *const u64) -> HRESULT,
+    get_stream: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, i32) -> HRESULT,
+    prepare_operation: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    set_operation_result: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+}
+
+/// 解压时每个条目需要的信息。
+struct ExtractItem {
+    path: String,
+    parts: Vec<String>,
+    is_dir: bool,
+    attrib: Option<u32>,
+    mtime: Option<u64>,
+    encrypted: bool,
+}
+
+/// 写到文件夹时的状态；为空表示只测试，不写文件。
+struct FolderTarget {
+    root: PathBuf,
+    items: Vec<ExtractItem>,
+    /// 解压到全新的空文件夹时，磁盘上有什么完全由我们自己写入，重名判断不必再去查磁盘。
+    fresh: bool,
+    /// 已经建好的文件夹、已经写出的文件（小写的完整路径）。
+    dirs: std::collections::HashSet<String>,
+    files: std::collections::HashSet<String>,
+    folder_times: Vec<(PathBuf, u64)>,
+    nested: Vec<PathBuf>,
+    current: Option<(*mut OutStream, PathBuf, u32, bool)>,
+    io_error: Option<String>,
+}
+
+struct ExtractState {
+    total: u64,
+    last_percent: Option<u32>,
+    result: i32,
+    first_error: Option<(u32, i32)>,
+    current_index: u32,
+    target: Option<FolderTarget>,
+}
+
+#[repr(C)]
+struct ExtractCallback {
+    vtbl: *const ExtractCallbackVtbl,
+    pw_vtbl: *const PasswordVtbl,
+    refs: AtomicU32,
+    password: String,
+    stop: Arc<AtomicBool>,
+    sink: Option<Arc<dyn Sink>>,
+    state: Mutex<ExtractState>,
+}
+
+impl ComObject for ExtractCallback {
+    fn refs(&self) -> &AtomicU32 {
+        &self.refs
+    }
+    fn interface(&self, iid: &Guid) -> Option<*mut c_void> {
+        if *iid == IID_IUNKNOWN || *iid == IID_EXTRACT_CALLBACK || *iid == IID_PROGRESS {
+            Some(&self.vtbl as *const _ as *mut c_void)
+        } else if *iid == IID_CRYPTO_PASSWORD {
+            Some(&self.pw_vtbl as *const _ as *mut c_void)
+        } else {
+            None
+        }
+    }
+}
+
+const EC_PW: usize = offset_of!(ExtractCallback, pw_vtbl);
+
+static EXTRACT_CB_VTBL: ExtractCallbackVtbl = ExtractCallbackVtbl {
+    base: unknown::<ExtractCallback, 0>(),
+    set_total: ex_set_total,
+    set_completed: ex_set_completed,
+    get_stream: ex_get_stream,
+    prepare_operation: ex_prepare,
+    set_operation_result: ex_set_result,
+};
+static EXTRACT_PW_VTBL: PasswordVtbl = PasswordVtbl { base: unknown::<ExtractCallback, EC_PW>(), get_password: ex_password };
+
+unsafe extern "system" fn ex_password(this: *mut c_void, out: *mut *mut u16) -> HRESULT {
+    let cb = &*base::<ExtractCallback>(this, EC_PW);
+    *out = bstr(&cb.password);
+    S_OK
+}
+
+unsafe extern "system" fn ex_set_total(this: *mut c_void, total: u64) -> HRESULT {
+    let cb = &*(this as *mut ExtractCallback);
+    cb.state.lock().unwrap().total = total;
+    S_OK
+}
+
+unsafe extern "system" fn ex_set_completed(this: *mut c_void, value: *const u64) -> HRESULT {
+    let cb = &*(this as *mut ExtractCallback);
+    if !value.is_null() {
+        let mut st = cb.state.lock().unwrap();
+        if st.total > 0 {
+            let percent = ((*value as u128 * 100 / st.total as u128).min(100)) as u32;
+            if st.last_percent != Some(percent) {
+                st.last_percent = Some(percent);
+                drop(st);
+                if let Some(s) = &cb.sink {
+                    s.extract_progress(percent);
+                }
+            }
+        }
+    }
+    if cb.stop.load(Ordering::Relaxed) { E_ABORT } else { S_OK }
+}
+
+unsafe extern "system" fn ex_prepare(_: *mut c_void, _: i32) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn ex_get_stream(this: *mut c_void, index: u32, out: *mut *mut c_void, mode: i32) -> HRESULT {
+    let cb = &*(this as *mut ExtractCallback);
+    if !out.is_null() {
+        *out = null_mut();
+    }
+    if cb.stop.load(Ordering::Relaxed) {
+        return E_ABORT;
+    }
+    let mut st = cb.state.lock().unwrap();
+    st.current_index = index;
+    // 只测试时不需要输出流，7-Zip 仍会完整解码并校验
+    let Some(t) = st.target.as_mut() else { return S_OK };
+    if mode != 0 || index as usize >= t.items.len() {
+        return S_OK;
+    }
+    match t.open(index) {
+        Ok(Some(stream)) => {
+            *out = stream as *mut c_void;
+            S_OK
+        }
+        Ok(None) => S_OK,
+        Err(e) => {
+            let path = t.items[index as usize].path.clone();
+            t.io_error.get_or_insert(format!("无法写入 {path}：{e}"));
+            E_ABORT
+        }
+    }
+}
+
+unsafe extern "system" fn ex_set_result(this: *mut c_void, result: i32) -> HRESULT {
+    let cb = &*(this as *mut ExtractCallback);
+    let mut st = cb.state.lock().unwrap();
+    st.result = result;
+    let index = st.current_index;
+    if result != op::OK && st.first_error.is_none() {
+        st.first_error = Some((index, result));
+    }
+    if let Some(t) = st.target.as_mut() {
+        t.finish_current(result == op::OK);
+    }
+    S_OK
+}
+
+impl FolderTarget {
+    fn key(p: &Path) -> String {
+        p.to_string_lossy().to_lowercase()
+    }
+
+    /// 每个文件夹只建一次，并记下它的各级上层，之后同一文件夹里的文件不再调用系统。
+    fn ensure_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        if self.dirs.contains(&Self::key(dir)) {
+            return Ok(());
+        }
+        fs::create_dir_all(dir)?;
+        let root_len = self.root.as_os_str().len();
+        let mut d = Some(dir);
+        while let Some(x) = d {
+            if x.as_os_str().len() <= root_len || !self.dirs.insert(Self::key(x)) {
+                break;
+            }
+            d = x.parent();
+        }
+        Ok(())
+    }
+
+    /// 与 7z.exe -aou 相同：已有同名文件时改成 名字_1.扩展名。
+    fn free_name(&self, path: &Path) -> PathBuf {
+        let taken = |p: &Path| {
+            let k = Self::key(p);
+            self.files.contains(&k) || self.dirs.contains(&k) || crate::fileops::exists(p)
+        };
+        if !taken(path) {
+            return path.to_path_buf();
+        }
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let (stem, ext) = crate::fileops::split_ext(&name);
+        (1..).map(|i| dir.join(format!("{stem}_{i}{ext}"))).find(|c| !taken(c)).unwrap()
+    }
+
+    fn open(&mut self, index: u32) -> std::io::Result<Option<*mut OutStream>> {
+        let item = &self.items[index as usize];
+        let mut full = self.root.clone();
+        for p in &item.parts {
+            full.push(p);
+        }
+        if item.is_dir {
+            let mtime = item.mtime;
+            self.ensure_dir(&full)?;
+            if let Some(t) = mtime {
+                self.folder_times.push((full, t));
+            }
+            return Ok(None);
+        }
+        if let Some(dir) = full.parent() {
+            let dir = dir.to_path_buf();
+            self.ensure_dir(&dir)?;
+        }
+        let k = Self::key(&full);
+        if !self.fresh || self.files.contains(&k) || self.dirs.contains(&k) {
+            full = self.free_name(&full);
+        }
+        self.files.insert(Self::key(&full));
+        // 递归解压用：扩展名就是压缩包的直接记下；其余的看写出的头几百字节，docx 这类一律不算
+        let name = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let excluded = naming::is_excluded(&name);
+        let by_name = !excluded && naming::is_archive_by_name(&name);
+        let file = OpenOptions::new().write(true).create_new(true).open(&full)?;
+        let stream = into_com(OutStream {
+            vtbl: &OUT_STREAM_VTBL,
+            // 一份给 7-Zip，一份自己留着，在 SetOperationResult 里收尾
+            refs: AtomicU32::new(2),
+            state: Mutex::new(OutState {
+                file: Some(BufWriter::with_capacity(1 << 16, file)),
+                head: (!excluded && !by_name).then(|| Vec::with_capacity(HEAD_SIZE)),
+                error: None,
+            }),
+        });
+        self.current = Some((stream, full, index, by_name));
+        Ok(Some(stream))
+    }
+
+    fn finish_current(&mut self, ok: bool) {
+        let Some((stream, path, index, by_name)) = self.current.take() else { return };
+        unsafe {
+            {
+                let mut st = (*stream).state.lock().unwrap();
+                if ok && st.error.is_none() {
+                    let item = &self.items[index as usize];
+                    let attrs = item.attrib.map_or(0, windows_attrs);
+                    st.finish(item.mtime, attrs);
+                    if by_name || st.looks_like_archive() {
+                        self.nested.push(path.clone());
+                    }
+                } else {
+                    st.close();
+                }
+                if let Some(e) = &st.error {
+                    self.io_error.get_or_insert(format!("无法写入 {}：{e}", path.display()));
+                }
+            }
+            release(stream as *mut c_void);
+        }
+    }
+
+    fn apply_folder_times(&self) {
+        for (dir, t) in &self.folder_times {
+            // FILE_FLAG_BACKUP_SEMANTICS 才能打开文件夹；FILE_WRITE_ATTRIBUTES 足够改时间
+            if let Ok(f) = OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(dir) {
+                set_basic_info(&f, Some(*t), 0);
+            }
+        }
+    }
+}
+
+fn new_extract_callback(password: &str, stop: Arc<AtomicBool>, sink: Option<Arc<dyn Sink>>, target: Option<FolderTarget>) -> *mut ExtractCallback {
+    into_com(ExtractCallback {
+        vtbl: &EXTRACT_CB_VTBL,
+        pw_vtbl: &EXTRACT_PW_VTBL,
+        refs: AtomicU32::new(1),
+        password: password.to_string(),
+        stop,
+        sink,
+        state: Mutex::new(ExtractState { total: 0, last_percent: None, result: -1, first_error: None, current_index: 0, target }),
+    })
+}
+
+// ---------- 打开的压缩包 ----------
+
+/// 一个打开的压缩包。不是线程安全的，同一时间只能由一个线程使用。
+struct NativeArchive {
+    obj: *mut c_void,
+}
+
+unsafe impl Send for NativeArchive {}
+
+struct Entry {
+    index: u32,
+    is_dir: bool,
+    size: Option<u64>,
+    encrypted: bool,
+}
+
+enum OpenError {
+    /// 打开时要了密码：文件名也加密了。带上要密码的格式。
+    AskedPassword(u8),
+    /// 不是这个格式，或者打不开。
+    Failed,
+}
+
+impl NativeArchive {
+    fn open(create: CreateObjectFn, format: u8, source: &Source, password: Option<&str>, code_page: Option<u32>) -> Result<NativeArchive, OpenError> {
+        let mut obj: *mut c_void = null_mut();
+        let hr = unsafe { create(&clsid(format), &IID_IN_ARCHIVE, &mut obj) };
+        if hr != S_OK || obj.is_null() {
+            return Err(OpenError::Failed);
+        }
+        let archive = NativeArchive { obj };
+        if let Some(cp) = code_page {
+            archive.set_code_page(cp);
+        }
+        // .001 式分卷接成一个流；.part1.rar、.z01 式分卷由 7-Zip 通过回调按名字要后面的卷
+        let Ok(reader) = source.open_reader() else { return Err(OpenError::Failed) };
+        let stream = new_in_stream(reader);
+        let cb = into_com(OpenCallback {
+            vtbl: &OPEN_CB_VTBL,
+            pw_vtbl: &OPEN_PW_VTBL,
+            vol_vtbl: &OPEN_VOL_VTBL,
+            refs: AtomicU32::new(1),
+            password: password.map(str::to_string),
+            first: source.first().to_path_buf(),
+            asked: AtomicBool::new(false),
+        });
+        let max_start: u64 = 1 << 23;
+        let hr = unsafe { (vtbl::<InArchiveVtbl>(obj).open)(obj, stream, &max_start, cb as *mut c_void) };
+        let asked = unsafe { (*cb).asked.load(Ordering::SeqCst) };
+        unsafe {
+            release(stream);
+            release(cb as *mut c_void);
+        }
+        if hr == S_OK {
+            Ok(archive)
+        } else if asked {
+            Err(OpenError::AskedPassword(format))
+        } else {
+            Err(OpenError::Failed)
+        }
+    }
+
+    /// zip 文件名的代码页，与 7z.exe 的 -mcp 相同。
+    fn set_code_page(&self, cp: u32) {
+        let mut setter: *mut c_void = null_mut();
+        unsafe {
+            if (vtbl::<UnknownVtbl>(self.obj).query_interface)(self.obj, &IID_SET_PROPERTIES, &mut setter) != S_OK || setter.is_null() {
+                return;
+            }
+            let name: Vec<u16> = "cp".encode_utf16().chain(std::iter::once(0)).collect();
+            let names = [name.as_ptr()];
+            let value = PropVariant { vt: VT_UI4, val: cp as u64, ..Default::default() };
+            (vtbl::<SetPropertiesVtbl>(setter).set_properties)(setter, names.as_ptr(), &value, 1);
+            release(setter);
+        }
+    }
+
+    fn count(&self) -> u32 {
+        let mut n = 0u32;
+        unsafe {
+            if (vtbl::<InArchiveVtbl>(self.obj).get_number_of_items)(self.obj, &mut n) != S_OK {
+                return 0;
+            }
+        }
+        n
+    }
+
+    fn prop(&self, index: u32, prop: u32) -> PropVariant {
+        let mut v = PropVariant::default();
+        unsafe {
+            if (vtbl::<InArchiveVtbl>(self.obj).get_property)(self.obj, index, prop, &mut v) != S_OK {
+                PropVariantClear(&mut v);
+                return PropVariant::default();
+            }
+        }
+        v
+    }
+
+    fn read_bool(&self, index: u32, prop: u32) -> bool {
+        let mut v = self.prop(index, prop);
+        let r = v.vt == VT_BOOL && (v.val & 0xFFFF) != 0;
+        unsafe { PropVariantClear(&mut v) };
+        r
+    }
+
+    fn read_u64(&self, index: u32, prop: u32) -> Option<u64> {
+        let mut v = self.prop(index, prop);
+        let r = match v.vt {
+            VT_UI8 => Some(v.val),
+            VT_UI4 => Some(v.val & 0xFFFF_FFFF),
+            _ => None,
+        };
+        unsafe { PropVariantClear(&mut v) };
+        r
+    }
+
+    fn read_filetime(&self, index: u32, prop: u32) -> Option<u64> {
+        let mut v = self.prop(index, prop);
+        let r = (v.vt == VT_FILETIME && v.val != 0).then_some(v.val);
+        unsafe { PropVariantClear(&mut v) };
+        r
+    }
+
+    fn read_string(&self, index: u32, prop: u32) -> Option<String> {
+        let mut v = self.prop(index, prop);
+        let r = if v.vt == VT_BSTR && v.val != 0 {
+            unsafe {
+                let p = v.val as *const u16;
+                let len = SysStringLen(p) as usize;
+                Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
+            }
+        } else {
+            None
+        };
+        unsafe { PropVariantClear(&mut v) };
+        r
+    }
+
+    fn entries(&self) -> Vec<Entry> {
+        (0..self.count())
+            .map(|i| Entry {
+                index: i,
+                is_dir: self.read_bool(i, KPID_IS_DIR),
+                size: self.read_u64(i, KPID_SIZE),
+                encrypted: self.read_bool(i, KPID_ENCRYPTED),
+            })
+            .collect()
+    }
+
+    /// 解码这一项需要的字典大小；不知道时返回 None。
+    fn dictionary_size(&self, index: u32) -> Option<u64> {
+        if let Some(d) = self.read_u64(index, KPID_DICTIONARY_SIZE).filter(|&d| d > 0) {
+            return Some(d);
+        }
+        self.read_string(index, KPID_METHOD).and_then(|m| super::parse_dictionary_size(&m))
+    }
+
+    fn extract_raw(&self, indices: &[u32], test: bool, cb: *mut ExtractCallback) -> HRESULT {
+        unsafe { (vtbl::<InArchiveVtbl>(self.obj).extract)(self.obj, indices.as_ptr(), indices.len() as u32, test as i32, cb as *mut c_void) }
+    }
+
+    /// 用这个密码测试一个加密文件。与 7z.exe 一致：加密文件解出错就视为密码不对。
+    fn test(&self, index: u32, password: &str, stop: &Arc<AtomicBool>) -> ArchiveResult {
+        let cb = new_extract_callback(password, stop.clone(), None, None);
+        let hr = self.extract_raw(&[index], true, cb);
+        let result = unsafe { (*cb).state.lock().unwrap().result };
+        unsafe { release(cb as *mut c_void) };
+        if stop.load(Ordering::Relaxed) {
+            return ArchiveResult::fail(ResultKind::UserStopped);
+        }
+        if hr == S_OK && result == op::OK {
+            return ArchiveResult::success(Some(password.to_string()));
+        }
+        if result == op::UNSUPPORTED_METHOD {
+            return ArchiveResult::fail_with(ResultKind::UnknownError, "7-Zip 不支持这个压缩包的压缩或加密方式");
+        }
+        ArchiveResult::fail(ResultKind::WrongPassword)
+    }
+}
+
+impl Drop for NativeArchive {
+    fn drop(&mut self) {
+        unsafe {
+            (vtbl::<InArchiveVtbl>(self.obj).close)(self.obj);
+            release(self.obj);
+        }
+    }
+}
+
+/// 依次尝试各个格式打开。要了密码说明格式对了，只是密码不对或没给，不再试别的格式。
+fn open_any(create: CreateObjectFn, source: &Source, password: Option<&str>, code_page: Option<u32>) -> Result<(NativeArchive, u8), OpenError> {
+    for format in super::format_candidates(source) {
+        match NativeArchive::open(create, format, source, password, code_page) {
+            Ok(a) => return Ok((a, format)),
+            Err(OpenError::AskedPassword(f)) => return Err(OpenError::AskedPassword(f)),
+            Err(OpenError::Failed) => {}
+        }
+    }
+    Err(OpenError::Failed)
+}
+
+fn missing_volume_or_bad(source: &Source) -> ArchiveResult {
+    let name = source.first().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if source.files.len() == 1 && naming::is_strict_volume_name(&name) {
+        ArchiveResult::fail(ResultKind::MissingVolume)
+    } else {
+        ArchiveResult::fail(ResultKind::WrongFiletype)
+    }
+}
+
+pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[String], stop_arc: &Arc<AtomicBool>, sink: &dyn Sink) -> ArchiveResult {
+    let stop: &AtomicBool = stop_arc;
+    let parallel = super::default_parallelism();
+    let progress = |done: usize, total: usize| sink.password_progress(done, total);
+
+    let first = match open_any(create, source, None, None) {
+        Ok((a, format)) => (a, format),
+        Err(OpenError::AskedPassword(format)) => {
+            // 打开时要了密码：文件名也加密了，每个密码都要重新打开一次来验证
+            sink.step("找密码");
+            let open_with = |pw: &str| {
+                if stop.load(Ordering::Relaxed) {
+                    return ArchiveResult::fail(ResultKind::UserStopped);
+                }
+                match NativeArchive::open(create, format, source, Some(pw), None) {
+                    Ok(_) => ArchiveResult::success(Some(pw.to_string())),
+                    Err(_) => ArchiveResult::fail(ResultKind::WrongPassword),
+                }
+            };
+            if format == super::FMT_7Z {
+                if let Some(probe) = source.key_probe() {
+                    return super::search_with_keys(&probe, candidates, parallel, stop, sink, &open_with);
+                }
+            }
+            return super::search(candidates, parallel, stop, &progress, &open_with);
+        }
+        Err(OpenError::Failed) => return missing_volume_or_bad(source),
+    };
+    let (archive, format) = first;
+    let entries = archive.entries();
+    let Some(target) = entries.iter().filter(|e| !e.is_dir && e.encrypted).min_by_key(|e| e.size.unwrap_or(u64::MAX)).map(|e| e.index) else {
+        return ArchiveResult::success(Some(FAKE_PASSWORD.to_string()));
+    };
+    sink.step("找密码");
+    // 字典很大时少开几个解码器，避免内存暴涨
+    let limit = super::memory_limited_parallelism(archive.dictionary_size(target));
+    let parallel = parallel.min(limit);
+    // 同一个打开的压缩包不能多线程同时用：每个并行任务取一个，不够再打开新的
+    let pool: Mutex<Vec<NativeArchive>> = Mutex::new(vec![archive]);
+    let test_with = |pw: &str| {
+        if stop.load(Ordering::Relaxed) {
+            return ArchiveResult::fail(ResultKind::UserStopped);
+        }
+        let a = pool.lock().unwrap().pop();
+        let a = match a {
+            Some(a) => a,
+            None => match NativeArchive::open(create, format, source, None, None) {
+                Ok(a) => a,
+                Err(_) => return ArchiveResult::fail_with(ResultKind::UnknownError, "压缩包无法再次打开"),
+            },
+        };
+        let r = a.test(target, pw, stop_arc);
+        pool.lock().unwrap().push(a);
+        r
+    };
+    if format == super::FMT_7Z {
+        if let Some(probe) = source.key_probe() {
+            return super::search_with_keys(&probe, candidates, parallel, stop, sink, &test_with);
+        }
+    }
+    super::search(candidates, parallel, stop, &progress, &test_with)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract(
+    create: CreateObjectFn,
+    source: &Source,
+    password: &str,
+    out_dir: &Path,
+    exclude_rules: &[String],
+    code_page: Option<u32>,
+    stop: Arc<AtomicBool>,
+    sink: Arc<dyn Sink>,
+) -> (ArchiveResult, Vec<PathBuf>) {
+    let pw = (password != FAKE_PASSWORD).then_some(password);
+    let archive = match open_any(create, source, Some(pw.unwrap_or("")), code_page) {
+        Ok((a, _)) => a,
+        Err(OpenError::AskedPassword(_)) => return (ArchiveResult::fail(ResultKind::WrongPassword), Vec::new()),
+        Err(OpenError::Failed) => return (missing_volume_or_bad(source), Vec::new()),
+    };
+    let fresh = !out_dir.exists() || fs::read_dir(out_dir).map(|mut d| d.next().is_none()).unwrap_or(false);
+    if let Err(e) = fs::create_dir_all(out_dir) {
+        return (ArchiveResult::fail_with(ResultKind::UnknownError, format!("无法创建文件夹：{e}")), Vec::new());
+    }
+    let root = crate::fileops::full_path(out_dir);
+    let rules = super::compile_rules(exclude_rules);
+    let count = archive.count();
+    let default_name = source.default_item_name();
+    let mut items = Vec::with_capacity(count as usize);
+    let mut indices = Vec::new();
+    for i in 0..count {
+        let path = archive.read_string(i, KPID_PATH).unwrap_or_default();
+        let mut parts = super::safe_parts(&path);
+        if parts.is_empty() {
+            parts.push(if count == 1 { default_name.clone() } else { format!("未命名{}", i + 1) });
+        }
+        let item = ExtractItem {
+            path: parts.join("\\"),
+            is_dir: archive.read_bool(i, KPID_IS_DIR),
+            // tar 这类只有 Unix 权限的，换成带 Unix 扩展标记的属性
+            attrib: archive
+                .read_u64(i, KPID_ATTRIB)
+                .map(|a| a as u32)
+                .or_else(|| archive.read_u64(i, KPID_POSIX_ATTRIB).map(|m| ((m as u32 & 0xFFFF) << 16) | 0x8000)),
+            mtime: archive.read_filetime(i, KPID_MTIME),
+            encrypted: archive.read_bool(i, KPID_ENCRYPTED),
+            parts,
+        };
+        if !super::excluded(&rules, &item.parts) {
+            indices.push(i);
+        }
+        items.push(item);
+    }
+    if indices.is_empty() {
+        return (ArchiveResult::success(Some(password.to_string())), Vec::new());
+    }
+    let mut dirs = std::collections::HashSet::new();
+    dirs.insert(FolderTarget::key(&root));
+    let target = FolderTarget {
+        root,
+        items,
+        fresh,
+        dirs,
+        files: Default::default(),
+        folder_times: Vec::new(),
+        nested: Vec::new(),
+        current: None,
+        io_error: None,
+    };
+    let cb = new_extract_callback(password, stop.clone(), Some(sink), Some(target));
+    let hr = archive.extract_raw(&indices, false, cb);
+    let (target, first_error) = unsafe {
+        let mut st = (*cb).state.lock().unwrap();
+        let mut t = st.target.take().unwrap();
+        t.finish_current(false);
+        (t, st.first_error)
+    };
+    unsafe { release(cb as *mut c_void) };
+    drop(archive);
+    target.apply_folder_times();
+    let nested = target.nested.clone();
+    let result = if stop.load(Ordering::Relaxed) || (hr == E_ABORT && target.io_error.is_none()) {
+        ArchiveResult::fail(ResultKind::UserStopped)
+    } else if let Some(io) = target.io_error.clone() {
+        ArchiveResult::fail_with(ResultKind::UnknownError, io)
+    } else if let Some((index, code)) = first_error {
+        let item = &target.items[index as usize];
+        super::map_error(code, item.encrypted, &item.path)
+    } else if hr != S_OK {
+        ArchiveResult::fail_with(ResultKind::UnknownError, format!("7z.dll 返回 0x{:08X}", hr as u32))
+    } else {
+        ArchiveResult::success(Some(password.to_string()))
+    };
+    (result, nested)
+}
