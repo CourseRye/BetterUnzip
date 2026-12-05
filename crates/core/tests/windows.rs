@@ -567,7 +567,8 @@ fn flatten_layouts() {
     let dup = make(&c.out("重名.7z"), &[one.parent().unwrap(), two.parent().unwrap()], None, &[]);
     let e = env(&c, |s| s.layout = LayoutMode::Flatten);
     let (_, items) = run(&e, &[file, dup], ArchiveMode::Extract);
-    let dest = items[0].extract_path.clone().unwrap();
+    let first = items.iter().find(|i| i.file_path.ends_with("解散文件夹测试（移动文件）.zip")).unwrap();
+    let dest = first.extract_path.clone().unwrap();
     assert_eq!(dest, c.out("解散文件夹测试（移动文件）"));
     let entries: Vec<PathBuf> = fs::read_dir(&dest).unwrap().flatten().map(|e| e.path()).collect();
     assert!(entries.iter().all(|p| p.is_file()), "不应再有子文件夹");

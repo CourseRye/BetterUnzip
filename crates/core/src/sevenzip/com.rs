@@ -65,6 +65,7 @@ const KPID_MTIME: u32 = 12;
 const KPID_ENCRYPTED: u32 = 15;
 const KPID_DICTIONARY_SIZE: u32 = 18;
 const KPID_METHOD: u32 = 22;
+const KPID_POSIX_ATTRIB: u32 = 53;
 
 const VT_BOOL: u16 = 11;
 const VT_BSTR: u16 = 8;
@@ -1127,7 +1128,11 @@ pub fn extract(
         let item = ExtractItem {
             path: parts.join("\\"),
             is_dir: archive.read_bool(i, KPID_IS_DIR),
-            attrib: archive.read_u64(i, KPID_ATTRIB).map(|a| a as u32),
+            // tar 这类只有 Unix 权限的，换成带 Unix 扩展标记的属性
+            attrib: archive
+                .read_u64(i, KPID_ATTRIB)
+                .map(|a| a as u32)
+                .or_else(|| archive.read_u64(i, KPID_POSIX_ATTRIB).map(|m| ((m as u32 & 0xFFFF) << 16) | 0x8000)),
             mtime: archive.read_filetime(i, KPID_MTIME),
             encrypted: archive.read_bool(i, KPID_ENCRYPTED),
             parts,
