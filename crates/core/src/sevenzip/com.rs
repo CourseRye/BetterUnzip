@@ -395,6 +395,15 @@ impl OutState {
     }
 }
 
+/// 要设置的只读、隐藏、系统属性。带 Unix 权限的（tar 等），没有任何写权限时算只读，与 7-Zip 相同。
+fn windows_attrs(a: u32) -> u32 {
+    let mut r = a & 0x7;
+    if a & 0x8000 != 0 && (a >> 16) & 0o222 == 0 {
+        r |= 0x1;
+    }
+    r
+}
+
 fn set_basic_info(file: &File, mtime: Option<u64>, extra_attrs: u32) {
     use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, SetFileInformationByHandle, FILE_BASIC_INFO};
     let info = FILE_BASIC_INFO {
@@ -771,8 +780,7 @@ impl FolderTarget {
                 let mut st = (*stream).state.lock().unwrap();
                 if ok && st.error.is_none() {
                     let item = &self.items[index as usize];
-                    // 只读、隐藏、系统；带 Unix 权限的（tar 等）只取只读
-                    let attrs = item.attrib.map_or(0, |a| if a & 0x8000 != 0 { a & 0x1 } else { a & 0x7 });
+                    let attrs = item.attrib.map_or(0, windows_attrs);
                     st.finish(item.mtime, attrs);
                     if by_name || st.looks_like_archive() {
                         self.nested.push(path.clone());

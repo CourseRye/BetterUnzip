@@ -302,7 +302,8 @@ fn finds_password_in_common_formats() {
 #[test]
 fn special_character_password_and_file_name() {
     let c = Ctx::new("special");
-    let pw = "a\"b c%PATH%&^|<>";
+    // 程序把密码直接交给 7z.dll，不经过命令行；造数据的 7z.exe 命令行传不了双引号，这里不用
+    let pw = "a'b c%PATH%&^|<>";
     let src = c.write("src/x.txt", b"hello");
     let archive = make(&c.out("special.7z"), &[&src], Some(pw), &["-mhe=on"]);
     let odd = make(&c.out("100%PATH% & ^ (1).7z"), &[&src], None, &[]);

@@ -108,7 +108,7 @@ pub fn get_title(file_name: &str) -> String {
         return file_name.to_string();
     }
     let mut title = &file_name[..dot];
-    if title.len() >= 4 && title[title.len() - 4..].eq_ignore_ascii_case(".tar") {
+    if title.len() >= 4 && title.as_bytes()[title.len() - 4..].eq_ignore_ascii_case(b".tar") {
         title = &title[..title.len() - 4];
     }
     if title.is_empty() { file_name.to_string() } else { title.to_string() }
@@ -224,6 +224,8 @@ mod tests {
         assert_eq!(get_title("a.tar.gz"), "a");
         assert_eq!(get_title("a.7z"), "a");
         assert_eq!(get_title("noext"), "noext");
+        assert_eq!(get_title("重名.7z"), "重名");
+        assert_eq!(get_title("中文包.TAR.gz"), "中文包");
         assert!(is_archive_by_name("x.7Z"));
         assert!(is_excluded("x.DOCX"));
         assert!(!is_archive_by_name("x.txt"));
