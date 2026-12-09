@@ -73,13 +73,13 @@ pub fn process(
         return Processed::only(extract);
     }
 
+    sink.extract_progress(100);
     let _ = std::fs::create_dir_all(&temp);
     sink.step("整理文件");
     let title = naming::get_title(&file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
     match layout::place(&temp, &target_dir, &title, s.layout, &nested_in_temp) {
         Ok((main, nested)) => {
             let _ = fileops::delete_path(&temp);
-            sink.extract_progress(100);
             Processed { result: ArchiveResult::success(Some(password)), main: Some(main), nested }
         }
         // 移动失败时保留临时文件夹，避免丢失已解压的内容

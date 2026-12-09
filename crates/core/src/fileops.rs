@@ -241,6 +241,48 @@ pub fn delete_to_recycle_bin(paths: &[PathBuf]) -> io::Result<()> {
     }
 }
 
+/// 在单独的线程里移到回收站，最多等 timeout；stop 变为 true 时也不再等。
+/// 移到回收站时系统会调用这类文件的外壳插件（例如 PDF 阅读器的缩略图、属性插件），
+/// 扩展名被改过的压缩包可能让插件卡住，这里不能让整个任务跟着卡住。
+/// 超时或停止时返回 TimedOut / Interrupted，那个线程留在后台自己结束。
+pub fn delete_to_recycle_bin_with_timeout(paths: &[PathBuf], timeout: std::time::Duration, stop: &std::sync::atomic::AtomicBool) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let list = paths.to_vec();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("recycle".into())
+        .spawn(move || {
+            #[cfg(windows)]
+            let com = {
+                use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+                // 调用外壳接口的线程需要先初始化 COM（单线程套间）
+                unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) >= 0 }
+            };
+            let r = delete_to_recycle_bin(&list);
+            #[cfg(windows)]
+            if com {
+                unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+            }
+            let _ = tx.send(r);
+        })?;
+    let start = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(r) => return r,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::other("移到回收站的线程意外退出")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已停止"));
+        }
+        if start.elapsed() >= timeout {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "系统处理超时"));
+        }
+    }
+}
+
 /// 程序数据目录。默认放在程序目录的 data 下；不可写时改用 %LOCALAPPDATA%\BetterUnzip。
 #[derive(Clone, Debug)]
 pub struct AppPaths {
@@ -341,5 +383,13 @@ mod tests {
         assert_eq!(sanitize_folder_name(" . "), "解压结果");
         assert_eq!(split_ext("a.tar.gz"), ("a.tar", ".gz"));
         assert_eq!(split_ext(".hidden"), (".hidden", ""));
+    }
+
+    #[test]
+    fn recycle_with_timeout() {
+        use std::sync::atomic::AtomicBool;
+        let stop = AtomicBool::new(false);
+        // 没有要删的文件时直接成功
+        assert!(delete_to_recycle_bin_with_timeout(&[PathBuf::from("不存在的文件-bu-test")], std::time::Duration::from_secs(5), &stop).is_ok());
     }
 }

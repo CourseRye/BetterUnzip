@@ -456,6 +456,8 @@ struct OpenCallback {
     password: Option<String>,
     first: PathBuf,
     asked: AtomicBool,
+    /// 打开大文件时 7-Zip 会不断报告进度，借这个机会响应停止。
+    stop: Arc<AtomicBool>,
 }
 
 impl ComObject for OpenCallback {
@@ -484,8 +486,9 @@ static OPEN_PW_VTBL: PasswordVtbl = PasswordVtbl { base: unknown::<OpenCallback,
 static OPEN_VOL_VTBL: VolumeVtbl =
     VolumeVtbl { base: unknown::<OpenCallback, OC_VOL>(), get_property: open_vol_property, get_stream: open_vol_stream };
 
-unsafe extern "system" fn open_set(_: *mut c_void, _: *const u64, _: *const u64) -> HRESULT {
-    S_OK
+unsafe extern "system" fn open_set(this: *mut c_void, _: *const u64, _: *const u64) -> HRESULT {
+    let cb = &*(this as *mut OpenCallback);
+    if cb.stop.load(Ordering::Relaxed) { E_ABORT } else { S_OK }
 }
 
 unsafe extern "system" fn open_password(this: *mut c_void, out: *mut *mut u16) -> HRESULT {
@@ -843,7 +846,17 @@ enum OpenError {
 }
 
 impl NativeArchive {
-    fn open(create: CreateObjectFn, format: u8, source: &Source, password: Option<&str>, code_page: Option<u32>) -> Result<NativeArchive, OpenError> {
+    fn open(
+        create: CreateObjectFn,
+        format: u8,
+        source: &Source,
+        password: Option<&str>,
+        code_page: Option<u32>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<NativeArchive, OpenError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(OpenError::Failed);
+        }
         let mut obj: *mut c_void = null_mut();
         let hr = unsafe { create(&clsid(format), &IID_IN_ARCHIVE, &mut obj) };
         if hr != S_OK || obj.is_null() {
@@ -864,6 +877,7 @@ impl NativeArchive {
             password: password.map(str::to_string),
             first: source.first().to_path_buf(),
             asked: AtomicBool::new(false),
+            stop: stop.clone(),
         });
         let max_start: u64 = 1 << 23;
         let hr = unsafe { (vtbl::<InArchiveVtbl>(obj).open)(obj, stream, &max_start, cb as *mut c_void) };
@@ -1009,9 +1023,18 @@ impl Drop for NativeArchive {
 }
 
 /// 依次尝试各个格式打开。要了密码说明格式对了，只是密码不对或没给，不再试别的格式。
-fn open_any(create: CreateObjectFn, source: &Source, password: Option<&str>, code_page: Option<u32>) -> Result<(NativeArchive, u8), OpenError> {
+fn open_any(
+    create: CreateObjectFn,
+    source: &Source,
+    password: Option<&str>,
+    code_page: Option<u32>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(NativeArchive, u8), OpenError> {
     for format in super::format_candidates(source) {
-        match NativeArchive::open(create, format, source, password, code_page) {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match NativeArchive::open(create, format, source, password, code_page, stop) {
             Ok(a) => return Ok((a, format)),
             Err(OpenError::AskedPassword(f)) => return Err(OpenError::AskedPassword(f)),
             Err(OpenError::Failed) => {}
@@ -1034,7 +1057,7 @@ pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[Stri
     let parallel = super::default_parallelism();
     let progress = |done: usize, total: usize| sink.password_progress(done, total);
 
-    let first = match open_any(create, source, None, None) {
+    let first = match open_any(create, source, None, None, stop_arc) {
         Ok((a, format)) => (a, format),
         Err(OpenError::AskedPassword(format)) => {
             // 打开时要了密码：文件名也加密了，每个密码都要重新打开一次来验证
@@ -1043,7 +1066,7 @@ pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[Stri
                 if stop.load(Ordering::Relaxed) {
                     return ArchiveResult::fail(ResultKind::UserStopped);
                 }
-                match NativeArchive::open(create, format, source, Some(pw), None) {
+                match NativeArchive::open(create, format, source, Some(pw), None, stop_arc) {
                     Ok(_) => ArchiveResult::success(Some(pw.to_string())),
                     Err(_) => ArchiveResult::fail(ResultKind::WrongPassword),
                 }
@@ -1055,6 +1078,7 @@ pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[Stri
             }
             return super::search(candidates, parallel, stop, &progress, &open_with);
         }
+        Err(OpenError::Failed) if stop.load(Ordering::Relaxed) => return ArchiveResult::fail(ResultKind::UserStopped),
         Err(OpenError::Failed) => return missing_volume_or_bad(source),
     };
     let (archive, format) = first;
@@ -1075,8 +1099,9 @@ pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[Stri
         let a = pool.lock().unwrap().pop();
         let a = match a {
             Some(a) => a,
-            None => match NativeArchive::open(create, format, source, None, None) {
+            None => match NativeArchive::open(create, format, source, None, None, stop_arc) {
                 Ok(a) => a,
+                Err(_) if stop.load(Ordering::Relaxed) => return ArchiveResult::fail(ResultKind::UserStopped),
                 Err(_) => return ArchiveResult::fail_with(ResultKind::UnknownError, "压缩包无法再次打开"),
             },
         };
@@ -1104,8 +1129,9 @@ pub fn extract(
     sink: Arc<dyn Sink>,
 ) -> (ArchiveResult, Vec<PathBuf>) {
     let pw = (password != FAKE_PASSWORD).then_some(password);
-    let archive = match open_any(create, source, Some(pw.unwrap_or("")), code_page) {
+    let archive = match open_any(create, source, Some(pw.unwrap_or("")), code_page, &stop) {
         Ok((a, _)) => a,
+        _ if stop.load(Ordering::Relaxed) => return (ArchiveResult::fail(ResultKind::UserStopped), Vec::new()),
         Err(OpenError::AskedPassword(_)) => return (ArchiveResult::fail(ResultKind::WrongPassword), Vec::new()),
         Err(OpenError::Failed) => return (missing_volume_or_bad(source), Vec::new()),
     };

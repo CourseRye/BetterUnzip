@@ -20,6 +20,9 @@ use crate::sevenzip::{SevenZip, Sink};
 
 const MAX_RECURSIVE_DEPTH: usize = 10;
 
+/// 移到回收站最多等这么久。系统调用外壳插件时可能卡住，超时就跳过这一步，压缩包保留。
+const RECYCLE_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskSource {
     User,
@@ -79,6 +82,10 @@ struct State {
     stop_after_current: bool,
     summary: RunSummary,
     run_start: Instant,
+    /// 第几轮任务。强制结束卡住的一轮时加一，旧线程之后的进度和统计都不再生效。
+    generation: u64,
+    /// 正在处理的文件，以及它是否已经解压完（只剩移到回收站等收尾）。
+    current: Option<(PathBuf, bool)>,
 }
 
 struct Inner {
@@ -96,23 +103,30 @@ struct Inner {
     epoch: Instant,
 }
 
-impl Sink for Inner {
+/// 一轮任务的进度回调：这一轮被强制结束后不再向界面报告。
+struct RunSink {
+    engine: Engine,
+    generation: u64,
+}
+
+impl Sink for RunSink {
     fn step(&self, text: &str) {
-        (self.events)(Event::Step(text.to_string()));
+        self.engine.emit(self.generation, Event::Step(text.to_string()));
     }
 
     /// 试密码很快时每秒会有上千次进度，全部送到界面会拖慢界面线程；最多每 50 毫秒报告一次，最后一个总会报告。
     fn password_progress(&self, done: usize, total: usize) {
-        let now = self.epoch.elapsed().as_millis() as u64;
-        if done < total && now.saturating_sub(self.last_password_progress.load(Ordering::Relaxed)) < 50 {
+        let inner = &self.engine.inner;
+        let now = inner.epoch.elapsed().as_millis() as u64;
+        if done < total && now.saturating_sub(inner.last_password_progress.load(Ordering::Relaxed)) < 50 {
             return;
         }
-        self.last_password_progress.store(now, Ordering::Relaxed);
-        (self.events)(Event::PasswordProgress { done, total });
+        inner.last_password_progress.store(now, Ordering::Relaxed);
+        self.engine.emit(self.generation, Event::PasswordProgress { done, total });
     }
 
     fn extract_progress(&self, percent: u32) {
-        (self.events)(Event::ExtractProgress(percent));
+        self.engine.emit(self.generation, Event::ExtractProgress(percent));
     }
 }
 
@@ -145,6 +159,8 @@ impl Engine {
                     stop_after_current: false,
                     summary: RunSummary::default(),
                     run_start: Instant::now(),
+                    generation: 0,
+                    current: None,
                 }),
                 touched: Mutex::new(Vec::new()),
                 session_passwords: Mutex::new(Vec::new()),
@@ -209,6 +225,52 @@ impl Engine {
         (self.inner.events)(Event::QueueChanged(0));
     }
 
+    /// 点了“立即停止”但当前这一步一直停不下来时（例如系统调用卡住），由界面调用：
+    /// 直接结束这一轮，让界面恢复、可以开始新的任务。卡住的线程留在后台，它之后的进度和统计都被忽略，
+    /// 只有处理完的文件结果还会报告。没在停止中时什么都不做，返回 false。
+    /// run 是点停止时 current_run() 的值，只结束那一轮，不会误伤之后新开始的任务。
+    pub fn abandon_stuck_run(&self, run: u64) -> bool {
+        let finished = {
+            let mut st = self.inner.state.lock().unwrap();
+            if st.generation != run || !st.running || !st.stop_now.load(Ordering::SeqCst) {
+                return false;
+            }
+            st.generation += 1;
+            // 还没解压完的文件记进“剩下的”，可以继续；已经解压完、只剩收尾的不再重复解压
+            if let Some((path, extracted)) = st.current.take() {
+                if !extracted {
+                    st.summary.remaining.push(path);
+                }
+            }
+            st.summary.stopped = true;
+            st.summary.elapsed = st.run_start.elapsed();
+            st.running = false;
+            std::mem::take(&mut st.summary)
+        };
+        (self.inner.events)(Event::RunFinished(finished));
+        let mut st = self.inner.state.lock().unwrap();
+        if !st.queue.is_empty() {
+            self.ensure_worker(&mut st);
+        }
+        true
+    }
+
+    /// 当前这一轮任务的编号，配合 abandon_stuck_run 使用。
+    pub fn current_run(&self) -> u64 {
+        self.inner.state.lock().unwrap().generation
+    }
+
+    /// 发给界面。被强制结束的那一轮只报告处理完的文件结果，其余都丢掉。
+    fn emit(&self, generation: u64, ev: Event) {
+        if matches!(ev, Event::ItemFinished(..)) || self.is_current(generation) {
+            (self.inner.events)(ev);
+        }
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.inner.state.lock().unwrap().generation == generation
+    }
+
     fn keep_queued(st: &mut State) {
         let paths: Vec<PathBuf> = st.queue.drain(..).flat_map(|b| b.paths).collect();
         st.summary.remaining.extend(paths);
@@ -236,15 +298,22 @@ impl Engine {
         st.stop_after_current = false;
         st.summary = RunSummary::default();
         st.run_start = Instant::now();
+        st.generation += 1;
+        st.current = None;
+        let generation = st.generation;
         let me = self.clone();
-        std::thread::Builder::new().name("engine".into()).spawn(move || me.run_loop()).expect("无法创建后台线程");
+        std::thread::Builder::new().name("engine".into()).spawn(move || me.run_loop(generation)).expect("无法创建后台线程");
     }
 
-    fn run_loop(&self) {
-        (self.inner.events)(Event::RunStarted);
+    fn run_loop(&self, generation: u64) {
+        self.emit(generation, Event::RunStarted);
         loop {
             let (batch, queued) = {
                 let mut st = self.inner.state.lock().unwrap();
+                // 这一轮已被强制结束：新的一轮由别的线程负责
+                if st.generation != generation {
+                    return;
+                }
                 if st.stop_after_current || st.stop_now.load(Ordering::SeqCst) {
                     break;
                 }
@@ -253,15 +322,19 @@ impl Engine {
                     None => break,
                 }
             };
-            (self.inner.events)(Event::QueueChanged(queued));
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.process_batch(batch)));
+            self.emit(generation, Event::QueueChanged(queued));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.process_batch(batch, generation)));
             if let Err(e) = r {
                 let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
-                (self.inner.events)(Event::Error(format!("处理出错：{msg}")));
+                self.emit(generation, Event::Error(format!("处理出错：{msg}")));
             }
         }
         let finished = {
             let mut st = self.inner.state.lock().unwrap();
+            if st.generation != generation {
+                return;
+            }
+            st.current = None;
             st.summary.stopped = st.stop_now.load(Ordering::SeqCst) || st.stop_after_current;
             st.summary.elapsed = st.run_start.elapsed();
             st.running = false;
@@ -283,31 +356,42 @@ impl Engine {
         sz.clone()
     }
 
-    fn stopping(&self) -> bool {
+    fn stopping(&self, generation: u64) -> bool {
         let st = self.inner.state.lock().unwrap();
-        st.stop_now.load(Ordering::SeqCst) || st.stop_after_current
+        st.generation != generation || st.stop_now.load(Ordering::SeqCst) || st.stop_after_current
     }
 
-    fn keep_remaining(&self, paths: impl IntoIterator<Item = PathBuf>) {
-        self.inner.state.lock().unwrap().summary.remaining.extend(paths);
+    fn keep_remaining(&self, generation: u64, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut st = self.inner.state.lock().unwrap();
+        if st.generation == generation {
+            st.summary.remaining.extend(paths);
+        }
     }
 
-    fn process_batch(&self, batch: Batch) {
+    /// 记下正在处理的文件；extracted 表示已经解压完，只剩收尾。
+    fn set_current(&self, generation: u64, current: Option<(PathBuf, bool)>) {
+        let mut st = self.inner.state.lock().unwrap();
+        if st.generation == generation {
+            st.current = current;
+        }
+    }
+
+    fn process_batch(&self, batch: Batch, generation: u64) {
         let mut s = self.inner.settings.snapshot();
         let mode = batch.mode;
         let Some(sz) = self.seven_zip() else {
-            (self.inner.events)(Event::Notice("找不到 7-Zip，请重新下载 BetterUnzip".into()));
+            self.emit(generation, Event::Notice("找不到 7-Zip，请重新下载 BetterUnzip".into()));
             return;
         };
         let stop = self.inner.state.lock().unwrap().stop_now.clone();
-        let sink: Arc<dyn Sink> = self.inner.clone();
+        let sink: Arc<dyn Sink> = Arc::new(RunSink { engine: self.clone(), generation });
         sink.step("准备");
         let files = collector::expand_paths(&batch.paths);
         let archives: Vec<PathBuf> = files.into_iter().filter(|f| collector::is_archive(f)).collect();
         let items = collector::group(&archives);
         if items.is_empty() {
             if matches!(batch.source, TaskSource::User | TaskSource::CommandLine) {
-                (self.inner.events)(Event::Notice("没有找到压缩包".into()));
+                self.emit(generation, Event::Notice("没有找到压缩包".into()));
             }
             return;
         }
@@ -318,14 +402,16 @@ impl Engine {
         let mut for_recursion = Vec::new();
         let total = items.len();
         for (i, mut item) in items.into_iter().enumerate() {
-            if self.stopping() {
+            if self.stopping(generation) {
                 // 这个和后面的都没处理
-                self.keep_remaining(std::iter::once(item.file_path.clone()));
+                self.keep_remaining(generation, std::iter::once(item.file_path.clone()));
                 continue;
             }
-            (self.inner.events)(Event::ItemStarted { index: i + 1, total, file: item.file_path.clone() });
+            self.set_current(generation, Some((item.file_path.clone(), false)));
+            self.emit(generation, Event::ItemStarted { index: i + 1, total, file: item.file_path.clone() });
             let candidates = self.build_candidates();
             let p = processor::process(&sz, &item, &candidates, &s, mode, &stop, &sink);
+            self.set_current(generation, Some((item.file_path.clone(), true)));
             item.result = p.result;
             item.extract_path = p.main.clone();
             if let Some(m) = &p.main {
@@ -337,19 +423,23 @@ impl Engine {
             }
             // 停止时被打断的这个文件也算没处理完
             if item.result.kind == ResultKind::UserStopped {
-                self.keep_remaining(std::iter::once(item.file_path.clone()));
+                self.keep_remaining(generation, std::iter::once(item.file_path.clone()));
             }
-            Self::post_process(&mut item, mode);
-            self.finish(item, mode);
+            Self::post_process(&mut item, mode, &stop, sink.as_ref());
+            self.finish(item, mode, generation);
         }
 
         if mode != ArchiveMode::Extract || !s.extract_nested || for_recursion.is_empty() || batch.depth >= MAX_RECURSIVE_DEPTH {
             return;
         }
-        if self.stopping() {
-            self.keep_remaining(for_recursion);
+        let mut st = self.inner.state.lock().unwrap();
+        if st.generation != generation {
+            return;
+        }
+        if st.stop_now.load(Ordering::SeqCst) || st.stop_after_current {
+            st.summary.remaining.extend(for_recursion);
         } else {
-            self.inner.state.lock().unwrap().queue.push_front(Batch {
+            st.queue.push_front(Batch {
                 paths: for_recursion,
                 source: TaskSource::Recursive,
                 depth: batch.depth + 1,
@@ -376,7 +466,8 @@ impl Engine {
 
     /// 解压成功后把压缩包移到回收站；失败时不动。
     /// 网络位置和 U 盘没有回收站，系统会直接永久删除，这时保留压缩包并说明。
-    fn post_process(item: &mut ArchiveItem, mode: ArchiveMode) {
+    /// 系统处理卡住（例如改成 .pdf 的压缩包让 PDF 插件卡住）时最多等 RECYCLE_TIMEOUT，点停止也不再等。
+    fn post_process(item: &mut ArchiveItem, mode: ArchiveMode, stop: &AtomicBool, sink: &dyn Sink) {
         if mode != ArchiveMode::Extract || !item.result.is_success() {
             return;
         }
@@ -384,17 +475,28 @@ impl Engine {
             item.notes.push("这个位置没有回收站，压缩包已保留".into());
             return;
         }
-        match fileops::delete_to_recycle_bin(&item.members) {
+        sink.step("移到回收站");
+        match fileops::delete_to_recycle_bin_with_timeout(&item.members, RECYCLE_TIMEOUT, stop) {
             Ok(()) => item.source_recycled = true,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                item.notes.push(format!("移到回收站超过 {} 秒没完成，已跳过，压缩包可能还在原处", RECYCLE_TIMEOUT.as_secs()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => item.notes.push("停止时还没移到回收站，压缩包可能还在原处".into()),
             Err(e) => item.notes.push(format!("压缩包没能移到回收站：{e}")),
         }
     }
 
-    fn finish(&self, mut item: ArchiveItem, mode: ArchiveMode) {
+    fn finish(&self, mut item: ArchiveItem, mode: ArchiveMode, generation: u64) {
         item.finished_at = Some(Local::now());
         let r = item.result.clone();
-        // 停止时被打断的文件不算失败，它记在“剩下的”里，可以继续
-        if r.kind != ResultKind::UserStopped {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if st.generation == generation {
+                st.current = None;
+            }
+        }
+        // 停止时被打断的文件不算失败，它记在“剩下的”里，可以继续；被强制结束的那一轮不再计入统计
+        if r.kind != ResultKind::UserStopped && self.is_current(generation) {
             let mut st = self.inner.state.lock().unwrap();
             match r.state() {
                 ResultState::Success => st.summary.success += 1,
