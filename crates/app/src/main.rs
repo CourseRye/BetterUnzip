@@ -49,6 +49,9 @@ thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
 }
 
+/// 点停止后最多等这么久，还没停下来就强制结束这一轮。
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
 fn with_app(f: impl FnOnce(&Rc<App>)) {
     APP.with(|a| {
         if let Some(app) = a.borrow().as_ref() {
@@ -377,7 +380,16 @@ fn wire(app: &Rc<App>) {
         }
     });
     let a = app.clone();
-    ui.on_stop(move || a.engine.stop_now());
+    ui.on_stop(move || {
+        let run = a.engine.current_run();
+        a.engine.stop_now();
+        // 当前这一步可能卡在系统调用里停不下来：等一会儿还没停，就直接结束这一轮，界面不再一直显示“停止中”
+        slint::Timer::single_shot(STOP_GRACE, move || {
+            with_app(|a| {
+                a.engine.abandon_stuck_run(run);
+            })
+        });
+    });
     let a = app.clone();
     ui.on_add_temp_password(move |t| a.add_temp_passwords(&t));
     let a = app.clone();
