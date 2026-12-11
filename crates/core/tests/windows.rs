@@ -95,7 +95,7 @@ fn make(archive: &Path, inputs: &[&Path], password: Option<&str>, opts: &[&str])
     cmd.arg("--").arg(archive);
     cmd.args(inputs);
     let out = cmd.output().unwrap();
-    assert!(out.status.success(), "创建压缩包失败：{}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "创建压缩包失败：{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     archive.to_path_buf()
 }
 
