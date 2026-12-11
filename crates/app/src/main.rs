@@ -220,13 +220,19 @@ impl App {
         self.engine.set_temp_passwords(self.temp_passwords.iter().map(|s| s.to_string()).collect());
     }
 
+    /// 首页输入的密码：本次优先试，同时直接存进密码本。
     fn add_temp_passwords(&self, text: &str) {
-        for pw in passwords::parse_input(text) {
+        let list = passwords::parse_input(text);
+        for pw in &list {
             if !self.temp_passwords.iter().any(|p| p == pw.as_str()) {
                 self.temp_passwords.insert(0, pw.into());
             }
         }
         self.sync_temp_passwords();
+        if !list.is_empty() {
+            self.passwords.add(&list);
+            self.refresh_password_count();
+        }
     }
 
     fn refresh_password_count(&self) {

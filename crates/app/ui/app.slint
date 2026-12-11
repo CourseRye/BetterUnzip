@@ -221,9 +221,9 @@ component HomePage inherits Rectangle {
             }
         }
 
-        // 本次先试的密码：只在本次运行中有效，用上的会自动存进密码本
+        // 本次先试的密码，同时存进密码本
         pw-input := LineEdit {
-            placeholder-text: "已知密码，回车添加";
+            placeholder-text: "已知密码，回车添加（同时存入密码本）";
             accepted(text) => {
                 root.add-temp-password(text);
                 self.text = "";
@@ -425,7 +425,7 @@ component SettingsPage inherits Rectangle {
                             wrap: no-wrap;
                             edited(text) => { root.filter-rules-changed(text); }
                         }
-                        Secondary { text: "每行一条，如 *.url"; }
+                        Secondary { text: "每行一条，如 *.url、营销.zip。解压时不解出这些文件；文件夹里和监视到的同名压缩包也不处理"; wrap: word-wrap; }
                     }
                 }
             }

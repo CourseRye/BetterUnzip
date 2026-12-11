@@ -388,10 +388,23 @@ impl Engine {
         sink.step("准备");
         let files = collector::expand_paths(&batch.paths);
         let archives: Vec<PathBuf> = files.into_iter().filter(|f| collector::is_archive(f)).collect();
-        let items = collector::group(&archives);
+        let mut items = collector::group(&archives);
+        // 跳过规则也用于压缩包本身：文件夹里和监视到的同名压缩包（例如 营销.zip）不处理；直接拖入的文件照常处理
+        let found = items.len();
+        if s.filter_enabled {
+            let explicit: Vec<String> = match batch.source {
+                TaskSource::User | TaskSource::CommandLine => batch.paths.iter().map(|p| path_key(&fileops::full_path(p))).collect(),
+                _ => Vec::new(),
+            };
+            let rules = crate::sevenzip::compile_rules(&s.filter_rules);
+            items.retain(|item| {
+                item.members.iter().any(|m| explicit.contains(&path_key(m))) || !crate::sevenzip::name_excluded(&rules, &item.file_path)
+            });
+        }
         if items.is_empty() {
             if matches!(batch.source, TaskSource::User | TaskSource::CommandLine) {
-                self.emit(generation, Event::Notice("没有找到压缩包".into()));
+                let text = if found > 0 { "压缩包都符合跳过规则，没有处理" } else { "没有找到压缩包" };
+                self.emit(generation, Event::Notice(text.into()));
             }
             return;
         }

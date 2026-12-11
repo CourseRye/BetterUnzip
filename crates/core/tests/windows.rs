@@ -95,7 +95,7 @@ fn make(archive: &Path, inputs: &[&Path], password: Option<&str>, opts: &[&str])
     cmd.arg("--").arg(archive);
     cmd.args(inputs);
     let out = cmd.output().unwrap();
-    assert!(out.status.success(), "创建压缩包失败：{}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "创建压缩包失败：{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     archive.to_path_buf()
 }
 
@@ -770,4 +770,48 @@ fn single_instance_forwards() {
     assert!(second, "第二个实例应转发后退出");
     let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(got, args);
+}
+
+/// zip 传统加密的预检：正确密码一定通过，大的“仅存储”文件也很快找到。
+#[test]
+fn zipcrypto_precheck() {
+    let c = Ctx::new("zipcrypto");
+    let big = c.write("src/big.bin", &random_bytes(30 << 20, 7));
+    let small = c.write("src/small.txt", b"small");
+    let cases = [
+        ("仅存储大文件", make(&c.out("z1.zip"), &[&big], Some("zpw1"), &["-tzip", "-mem=ZipCrypto", "-mx0"]), "zpw1"),
+        ("压缩", make(&c.out("z2.zip"), &[&small, &big], Some("zpw2"), &["-tzip", "-mem=ZipCrypto"]), "zpw2"),
+        // 7z.exe 不允许 ZipCrypto 用非 ASCII 密码；非 ASCII 密码不做预检，单元测试里已覆盖
+        ("特殊字符密码", make(&c.out("z3.zip"), &[&small], Some("p@ss word!#3"), &["-tzip", "-mem=ZipCrypto"]), "p@ss word!#3"),
+        ("AES", make(&c.out("z4.zip"), &[&small], Some("zpw4"), &["-tzip", "-mem=AES256"]), "zpw4"),
+    ];
+    for (name, path, password) in cases {
+        let mut list = wrong("w", 3000);
+        list.insert(2500, password.to_string());
+        let t = Instant::now();
+        let r = find(&path, &list);
+        println!("PERF zip {name}：3000 个密码 {} ms", t.elapsed().as_millis());
+        assert!(r.is_success(), "{name}：{r:?}");
+        assert_eq!(r.password.as_deref(), Some(password), "{name}");
+        assert_eq!(find(&path, &wrong("w", 500)).kind, ResultKind::WrongPassword, "{name}");
+    }
+}
+
+/// 跳过规则也用于文件夹里的压缩包；直接拖入的照常处理。
+#[test]
+fn skip_rules_block_archives() {
+    let c = Ctx::new("block");
+    let src = c.write("src/a.txt", b"a");
+    fs::create_dir_all(c.out("in")).unwrap();
+    let ad = make(&c.out("in/营销.zip"), &[&src], None, &["-tzip"]);
+    make(&c.out("in/资源.zip"), &[&src], None, &["-tzip"]);
+    let e = env(&c, |s| {
+        s.filter_enabled = true;
+        s.filter_rules = vec!["营销.zip".into()];
+    });
+    let (_, items) = run(&e, &[c.out("in")], ArchiveMode::Test);
+    let names: Vec<String> = items.iter().map(|i| i.file_path.file_name().unwrap().to_string_lossy().to_string()).collect();
+    assert_eq!(names, vec!["资源.zip".to_string()]);
+    let (_, items) = run(&e, &[ad], ArchiveMode::Test);
+    assert_eq!(items.len(), 1, "直接拖入的压缩包照常处理");
 }
