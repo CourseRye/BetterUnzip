@@ -781,7 +781,8 @@ fn zipcrypto_precheck() {
     let cases = [
         ("仅存储大文件", make(&c.out("z1.zip"), &[&big], Some("zpw1"), &["-tzip", "-mem=ZipCrypto", "-mx0"]), "zpw1"),
         ("压缩", make(&c.out("z2.zip"), &[&small, &big], Some("zpw2"), &["-tzip", "-mem=ZipCrypto"]), "zpw2"),
-        ("中文密码", make(&c.out("z3.zip"), &[&small], Some("密码 3"), &["-tzip", "-mem=ZipCrypto"]), "密码 3"),
+        // 7z.exe 不允许 ZipCrypto 用非 ASCII 密码；非 ASCII 密码不做预检，单元测试里已覆盖
+        ("特殊字符密码", make(&c.out("z3.zip"), &[&small], Some("p@ss word!#3"), &["-tzip", "-mem=ZipCrypto"]), "p@ss word!#3"),
         ("AES", make(&c.out("z4.zip"), &[&small], Some("zpw4"), &["-tzip", "-mem=AES256"]), "zpw4"),
     ];
     for (name, path, password) in cases {
