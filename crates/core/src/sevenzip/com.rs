@@ -1052,6 +1052,15 @@ fn missing_volume_or_bad(source: &Source) -> ArchiveResult {
     }
 }
 
+/// 单个 zip 文件或 .zip.001 式分卷才做预检；.z01 式分卷的数据分在各卷里，交给 7z.dll。
+fn zip_precheck(source: &Source, format: u8, target: u32, size: Option<u64>) -> Option<crate::zipcheck::ZipCryptoProbe> {
+    if format != super::FMT_ZIP || (source.files.len() > 1 && !source.is_numbered_split()) {
+        return None;
+    }
+    let mut r = source.open_reader().ok()?;
+    crate::zipcheck::ZipCryptoProbe::read(&mut r, target, size)
+}
+
 pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[String], stop_arc: &Arc<AtomicBool>, sink: &dyn Sink) -> ArchiveResult {
     let stop: &AtomicBool = stop_arc;
     let parallel = super::default_parallelism();
@@ -1087,6 +1096,15 @@ pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[Stri
         return ArchiveResult::success(Some(FAKE_PASSWORD.to_string()));
     };
     sink.step("找密码");
+    // zip 传统加密：先只算 12 字节的加密头，排除绝大多数错误密码，剩下的才让 7z.dll 去解压验证
+    let prechecked;
+    let candidates = match zip_precheck(source, format, target, entries.iter().find(|e| e.index == target).and_then(|e| e.size)) {
+        Some(probe) => {
+            prechecked = crate::zipcheck::filter(&probe, candidates);
+            &prechecked[..]
+        }
+        None => candidates,
+    };
     // 字典很大时少开几个解码器，避免内存暴涨
     let limit = super::memory_limited_parallelism(archive.dictionary_size(target));
     let parallel = parallel.min(limit);

@@ -521,6 +521,12 @@ pub(crate) fn excluded(rules: &[Regex], parts: &[String]) -> bool {
     rules.iter().any(|rx| parts.iter().any(|p| rx.is_match(p)) || rx.is_match(&joined))
 }
 
+/// 按文件名判断是否符合跳过规则，用于压缩包本身。
+pub(crate) fn name_excluded(rules: &[Regex], file: &Path) -> bool {
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    !name.is_empty() && rules.iter().any(|rx| rx.is_match(&name))
+}
+
 pub(crate) fn compile_rules(rules: &[String]) -> Vec<Regex> {
     rules.iter().filter(|r| !r.trim().is_empty()).filter_map(|r| wildcard_regex(r)).collect()
 }
@@ -589,6 +595,10 @@ mod tests {
         assert!(excluded(&r, &["a".into(), "x.TXT".into()]));
         assert!(excluded(&r, &["sub".into(), "y.bin".into()]));
         assert!(!excluded(&r, &["a".into(), "y.bin".into()]));
+        let r = compile_rules(&["营销.zip".into(), "*广告*".into()]);
+        assert!(name_excluded(&r, Path::new("d/营销.ZIP")));
+        assert!(name_excluded(&r, Path::new("d/看广告.7z")));
+        assert!(!name_excluded(&r, Path::new("d/资源.zip")));
     }
 
     #[test]
