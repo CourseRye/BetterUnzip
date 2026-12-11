@@ -288,6 +288,20 @@ impl SevenZip {
         }
     }
 
+    /// 大的 ZipCrypto 加密 zip（最小的加密文件也不小于 min_size）：返回第一个通过预检的密码，用来直接解压、
+    /// 顺带验证密码，省掉单独验证时整读一遍文件。其他情况返回 None。
+    pub fn quick_candidate(&self, files: &[PathBuf], candidates: &[String], min_size: u64, stop: &Arc<AtomicBool>) -> Option<String> {
+        #[cfg(windows)]
+        {
+            com::quick_candidate(self.create, &Source::new(files), candidates, min_size, stop)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (files, candidates, min_size, stop);
+            None
+        }
+    }
+
     /// 解压全部文件到 out_dir。与 7z.exe x -aou 一致：重名的自动编号；
     /// 路径里的 ..、盘符等会被去掉，不会写到 out_dir 外面。
     /// 返回值的第二项是解出的文件里本身是压缩包的那些（按名字或文件开头判断），供递归解压直接使用。
