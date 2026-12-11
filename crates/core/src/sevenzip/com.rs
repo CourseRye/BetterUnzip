@@ -1061,6 +1061,19 @@ fn zip_precheck(source: &Source, format: u8, target: u32, size: Option<u64>) -> 
     crate::zipcheck::ZipCryptoProbe::read(&mut r, target, size)
 }
 
+/// 最小的加密文件也不小于 min_size、且是 ZipCrypto 加密时，返回第一个通过预检的密码，否则返回 None。
+/// 只挑 ASCII 密码：非 ASCII 密码不做预检，拿来直接解压多半是白费。
+pub fn quick_candidate(create: CreateObjectFn, source: &Source, candidates: &[String], min_size: u64, stop: &Arc<AtomicBool>) -> Option<String> {
+    let (archive, format) = open_any(create, source, None, None, stop).ok()?;
+    let entries = archive.entries();
+    let target = entries.iter().filter(|e| !e.is_dir && e.encrypted).min_by_key(|e| e.size.unwrap_or(u64::MAX))?;
+    if target.size? < min_size {
+        return None;
+    }
+    let probe = zip_precheck(source, format, target.index, target.size)?;
+    candidates.iter().find(|c| c.is_ascii() && probe.may_match(c)).cloned()
+}
+
 pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[String], stop_arc: &Arc<AtomicBool>, sink: &dyn Sink) -> ArchiveResult {
     let stop: &AtomicBool = stop_arc;
     let parallel = super::default_parallelism();

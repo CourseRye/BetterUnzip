@@ -815,3 +815,40 @@ fn skip_rules_block_archives() {
     let (_, items) = run(&e, &[ad], ArchiveMode::Test);
     assert_eq!(items.len(), 1, "直接拖入的压缩包照常处理");
 }
+
+/// 大的 ZipCrypto zip 先拿第一个通过预检的密码直接解压；猜错了再照常找，结果不变。
+#[test]
+fn zipcrypto_direct_extract() {
+    use bu_core::models::ArchiveRole;
+    use bu_core::processor;
+    use bu_core::zipcheck::ZipCryptoProbe;
+    let c = Ctx::new("zipdirect");
+    let content = random_bytes(8 << 20, 11);
+    let big = c.write("src/big.bin", &content);
+    let zip = make(&c.out("in/big.zip"), &[&big], Some("right1"), &["-tzip", "-mem=ZipCrypto", "-mx0"]);
+    let probe = ZipCryptoProbe::read(&mut fs::File::open(&zip).unwrap(), 0, Some(content.len() as u64)).expect("应能读出加密头");
+    // 找一个能通过预检、但不对的密码，排在正确密码前面
+    let decoy = (0..100_000).map(|i| format!("d{i}")).find(|w| probe.may_match(w)).expect("应有通过预检的错误密码");
+    let item = ArchiveItem::new(zip.clone(), ArchiveRole::Normal, vec![zip.clone()]);
+    let s = AppSettings::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sink: Arc<dyn Sink> = Arc::new(NoSink);
+    let sz = sz();
+    assert_eq!(sz.quick_candidate(&[zip.clone()], &["x".into(), decoy.clone(), "right1".into()], 1, &stop).as_deref(), Some(decoy.as_str()));
+    assert_eq!(sz.quick_candidate(&[zip.clone()], &["right1".into()], u64::MAX, &stop), None, "小于门槛不直接解压");
+    for (name, list) in [("先猜错", vec![decoy.clone(), "w".into(), "right1".into()]), ("直接猜对", vec!["right1".into(), decoy.clone()])] {
+        let t = Instant::now();
+        let p = processor::process_with(&sz, &item, &list, &s, ArchiveMode::Extract, &stop, &sink, 1);
+        println!("PERF zip 直接解压 {name}：{} ms", t.elapsed().as_millis());
+        assert!(p.result.is_success(), "{name}：{:?}", p.result);
+        assert_eq!(p.result.password.as_deref(), Some("right1"), "{name}");
+        let main = p.main.unwrap();
+        let out = bu_core::fileops::walk_files(&main);
+        assert_eq!(out.len(), 1, "{name}");
+        assert_eq!(fs::read(&out[0]).unwrap(), content, "{name}");
+        fs::remove_dir_all(&main).unwrap();
+    }
+    let p = processor::process_with(&sz, &item, &[decoy.clone(), "w".into()], &s, ArchiveMode::Extract, &stop, &sink, 1);
+    assert_eq!(p.result.kind, ResultKind::WrongPassword);
+    c.no_temp_left();
+}

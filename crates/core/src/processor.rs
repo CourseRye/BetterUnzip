@@ -40,6 +40,10 @@ fn temp_name() -> String {
     format!("{TEMP_FOLDER_PREFIX}{:08x}", (mix.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32)
 }
 
+/// 加密文件至少这么大时，ZipCrypto 的 zip 先拿第一个通过预检的密码直接解压：解压时的校验就验证了密码，
+/// 省掉单独验证时把大文件整读一遍。猜错了再按原来的方式找密码。
+pub const DIRECT_EXTRACT_MIN_SIZE: u64 = 200 << 20;
+
 /// 找密码，解压时先放入唯一的临时文件夹，成功后再按整理方式移出。
 pub fn process(
     sz: &SevenZip,
@@ -50,24 +54,65 @@ pub fn process(
     stop: &Arc<AtomicBool>,
     sink: &Arc<dyn Sink>,
 ) -> Processed {
+    process_with(sz, item, candidates, s, mode, stop, sink, DIRECT_EXTRACT_MIN_SIZE)
+}
+
+/// 同 process，可以指定直接解压的大小门槛（测试用）。
+#[allow(clippy::too_many_arguments)]
+pub fn process_with(
+    sz: &SevenZip,
+    item: &ArchiveItem,
+    candidates: &[String],
+    s: &AppSettings,
+    mode: ArchiveMode,
+    stop: &Arc<AtomicBool>,
+    sink: &Arc<dyn Sink>,
+    direct_min_size: u64,
+) -> Processed {
     let file = &item.file_path;
     if !file.is_file() {
         return Processed::only(ArchiveResult::skip(Some("文件不存在")));
     }
     sink.step("检查压缩包");
-    let found = sz.find_password(&item.members, candidates, stop, sink.as_ref());
+    let mut rest: Vec<String> = candidates.to_vec();
+    if mode == ArchiveMode::Extract {
+        if let Some(guess) = sz.quick_candidate(&item.members, candidates, direct_min_size, stop) {
+            let p = extract_and_place(sz, item, &guess, s, stop, sink, "解压（同时验证密码）");
+            if p.result.kind != ResultKind::WrongPassword {
+                return p;
+            }
+            // 猜错了：这个密码不再试，其余照常找
+            rest.retain(|c| *c != guess);
+            sink.step("检查压缩包");
+        }
+    }
+    let found = sz.find_password(&item.members, &rest, stop, sink.as_ref());
     if !found.is_success() || mode == ArchiveMode::Test {
         return Processed::only(found);
     }
-
     let password = found.password.clone().unwrap_or_else(|| FAKE_PASSWORD.to_string());
+    extract_and_place(sz, item, &password, s, stop, sink, "解压")
+}
+
+/// 用给定的密码解压到临时文件夹，成功后按整理方式移出。
+#[allow(clippy::too_many_arguments)]
+fn extract_and_place(
+    sz: &SevenZip,
+    item: &ArchiveItem,
+    password: &str,
+    s: &AppSettings,
+    stop: &Arc<AtomicBool>,
+    sink: &Arc<dyn Sink>,
+    step: &str,
+) -> Processed {
+    let file = &item.file_path;
     let target_dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
     let temp = target_dir.join(temp_name());
-    sink.step("解压");
+    sink.step(step);
     sink.extract_progress(0);
     let rules: Vec<String> = if s.filter_enabled { s.filter_rules.clone() } else { Vec::new() };
     let code_page = resolve_code_page(file);
-    let (extract, nested_in_temp) = sz.extract(&item.members, &password, &temp, &rules, code_page, stop.clone(), sink.clone());
+    let (extract, nested_in_temp) = sz.extract(&item.members, password, &temp, &rules, code_page, stop.clone(), sink.clone());
     if !extract.is_success() {
         let _ = fileops::delete_path(&temp);
         return Processed::only(extract);
@@ -80,7 +125,7 @@ pub fn process(
     match layout::place(&temp, &target_dir, &title, s.layout, &nested_in_temp) {
         Ok((main, nested)) => {
             let _ = fileops::delete_path(&temp);
-            Processed { result: ArchiveResult::success(Some(password)), main: Some(main), nested }
+            Processed { result: ArchiveResult::success(Some(password.to_string())), main: Some(main), nested }
         }
         // 移动失败时保留临时文件夹，避免丢失已解压的内容
         Err(e) => Processed::only(ArchiveResult::fail_with(
