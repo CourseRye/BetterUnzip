@@ -40,7 +40,7 @@ fn temp_name() -> String {
     format!("{TEMP_FOLDER_PREFIX}{:08x}", (mix.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32)
 }
 
-/// 加密文件至少这么大时，ZipCrypto 的 zip 先拿第一个通过预检的密码直接解压：解压时的校验就验证了密码，
+/// 加密文件至少这么大时，每个密码只试解开头一小段，拿第一个没出错的直接解压：解压时的校验就验证了密码，
 /// 省掉单独验证时把大文件整读一遍。猜错了再按原来的方式找密码。
 pub const DIRECT_EXTRACT_MIN_SIZE: u64 = 200 << 20;
 
@@ -76,7 +76,7 @@ pub fn process_with(
     sink.step("检查压缩包");
     let mut rest: Vec<String> = candidates.to_vec();
     if mode == ArchiveMode::Extract {
-        if let Some(guess) = sz.quick_candidate(&item.members, candidates, direct_min_size, stop) {
+        if let Some(guess) = sz.quick_candidate(&item.members, candidates, direct_min_size, stop, sink.as_ref()) {
             let p = extract_and_place(sz, item, &guess, s, stop, sink, "解压（同时验证密码）");
             if p.result.kind != ResultKind::WrongPassword {
                 return p;

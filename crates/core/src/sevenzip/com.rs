@@ -581,6 +581,9 @@ struct ExtractState {
     first_error: Option<(u32, i32)>,
     current_index: u32,
     target: Option<FolderTarget>,
+    /// 只试开头时：处理到这么多字节就中断。
+    limit: Option<u64>,
+    limit_reached: bool,
 }
 
 #[repr(C)]
@@ -637,6 +640,10 @@ unsafe extern "system" fn ex_set_completed(this: *mut c_void, value: *const u64)
     let cb = &*(this as *mut ExtractCallback);
     if !value.is_null() {
         let mut st = cb.state.lock().unwrap();
+        if st.limit.is_some_and(|n| *value >= n) {
+            st.limit_reached = true;
+            return E_ABORT;
+        }
         if st.total > 0 {
             let percent = ((*value as u128 * 100 / st.total as u128).min(100)) as u32;
             if st.last_percent != Some(percent) {
@@ -818,7 +825,7 @@ fn new_extract_callback(password: &str, stop: Arc<AtomicBool>, sink: Option<Arc<
         password: password.to_string(),
         stop,
         sink,
-        state: Mutex::new(ExtractState { total: 0, last_percent: None, result: -1, first_error: None, current_index: 0, target }),
+        state: Mutex::new(ExtractState { total: 0, last_percent: None, result: -1, first_error: None, current_index: 0, target, limit: None, limit_reached: false }),
     })
 }
 
@@ -995,15 +1002,20 @@ impl NativeArchive {
     }
 
     /// 用这个密码测试一个加密文件。与 7z.exe 一致：加密文件解出错就视为密码不对。
-    fn test(&self, index: u32, password: &str, stop: &Arc<AtomicBool>) -> ArchiveResult {
+    /// limit 有值时只试开头：解到这么多字节还没出错就中断，返回成功，表示密码很可能是对的。
+    fn test(&self, index: u32, password: &str, limit: Option<u64>, stop: &Arc<AtomicBool>) -> ArchiveResult {
         let cb = new_extract_callback(password, stop.clone(), None, None);
+        unsafe { (*cb).state.lock().unwrap().limit = limit };
         let hr = self.extract_raw(&[index], true, cb);
-        let result = unsafe { (*cb).state.lock().unwrap().result };
+        let (result, limit_reached) = unsafe {
+            let st = (*cb).state.lock().unwrap();
+            (st.result, st.limit_reached && st.first_error.is_none())
+        };
         unsafe { release(cb as *mut c_void) };
         if stop.load(Ordering::Relaxed) {
             return ArchiveResult::fail(ResultKind::UserStopped);
         }
-        if hr == S_OK && result == op::OK {
+        if limit_reached || (hr == S_OK && result == op::OK) {
             return ArchiveResult::success(Some(password.to_string()));
         }
         if result == op::UNSUPPORTED_METHOD {
@@ -1061,17 +1073,45 @@ fn zip_precheck(source: &Source, format: u8, target: u32, size: Option<u64>) -> 
     crate::zipcheck::ZipCryptoProbe::read(&mut r, target, size)
 }
 
-/// 最小的加密文件也不小于 min_size、且是 ZipCrypto 加密时，返回第一个通过预检的密码，否则返回 None。
-/// 只挑 ASCII 密码：非 ASCII 密码不做预检，拿来直接解压多半是白费。
-pub fn quick_candidate(create: CreateObjectFn, source: &Source, candidates: &[String], min_size: u64, stop: &Arc<AtomicBool>) -> Option<String> {
+/// 只试开头时解到多少字节为止。密码不对时，压缩过的数据几乎立刻就会解错，AES 的 zip 和 rar5 更是一开始就校验密码。
+const QUICK_TEST_BYTES: u64 = 16 << 20;
+
+/// 用来判断“只试开头”能不能分辨密码对错的密码，不可能是真的密码。
+const IMPOSSIBLE_PASSWORD: &str = "BetterUnzip:0f6e1c9a-not-a-password";
+
+/// 最小的加密文件也不小于 min_size 时，每个密码只试解开头一小段，返回第一个没出错的；不适用时返回 None。
+/// 不压缩又不带密码校验的（例如仅存储的加密 7z），什么密码都能通过，试开头没有意义，也返回 None。
+pub fn quick_candidate(
+    create: CreateObjectFn,
+    source: &Source,
+    candidates: &[String],
+    min_size: u64,
+    stop: &Arc<AtomicBool>,
+    sink: &dyn Sink,
+) -> Option<String> {
     let (archive, format) = open_any(create, source, None, None, stop).ok()?;
     let entries = archive.entries();
     let target = entries.iter().filter(|e| !e.is_dir && e.encrypted).min_by_key(|e| e.size.unwrap_or(u64::MAX))?;
     if target.size? < min_size {
         return None;
     }
-    let probe = zip_precheck(source, format, target.index, target.size)?;
-    candidates.iter().find(|c| c.is_ascii() && probe.may_match(c)).cloned()
+    let prechecked;
+    let candidates = match zip_precheck(source, format, target.index, target.size) {
+        Some(probe) => {
+            prechecked = crate::zipcheck::rank(&probe, candidates);
+            &prechecked[..]
+        }
+        None => {
+            let r = archive.test(target.index, IMPOSSIBLE_PASSWORD, Some(QUICK_TEST_BYTES), stop);
+            if r.kind != ResultKind::WrongPassword {
+                return None;
+            }
+            candidates
+        }
+    };
+    sink.step("找密码");
+    let found = test_candidates(create, source, archive, format, target.index, candidates, Some(QUICK_TEST_BYTES), stop, sink);
+    if found.is_success() { found.password } else { None }
 }
 
 pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[String], stop_arc: &Arc<AtomicBool>, sink: &dyn Sink) -> ArchiveResult {
@@ -1118,9 +1158,26 @@ pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[Stri
         }
         None => candidates,
     };
+    test_candidates(create, source, archive, format, target, candidates, None, stop_arc, sink)
+}
+
+/// 拿第 target 项并行测试密码，返回按优先级第一个正确的。limit 的含义见 NativeArchive::test。
+#[allow(clippy::too_many_arguments)]
+fn test_candidates(
+    create: CreateObjectFn,
+    source: &Source,
+    archive: NativeArchive,
+    format: u8,
+    target: u32,
+    candidates: &[String],
+    limit: Option<u64>,
+    stop_arc: &Arc<AtomicBool>,
+    sink: &dyn Sink,
+) -> ArchiveResult {
+    let stop: &AtomicBool = stop_arc;
+    let progress = |done: usize, total: usize| sink.password_progress(done, total);
     // 字典很大时少开几个解码器，避免内存暴涨
-    let limit = super::memory_limited_parallelism(archive.dictionary_size(target));
-    let parallel = parallel.min(limit);
+    let parallel = super::default_parallelism().min(super::memory_limited_parallelism(archive.dictionary_size(target)));
     // 同一个打开的压缩包不能多线程同时用：每个并行任务取一个，不够再打开新的
     let pool: Mutex<Vec<NativeArchive>> = Mutex::new(vec![archive]);
     let test_with = |pw: &str| {
@@ -1136,7 +1193,7 @@ pub fn find_password(create: CreateObjectFn, source: &Source, candidates: &[Stri
                 Err(_) => return ArchiveResult::fail_with(ResultKind::UnknownError, "压缩包无法再次打开"),
             },
         };
-        let r = a.test(target, pw, stop_arc);
+        let r = a.test(target, pw, limit, stop_arc);
         pool.lock().unwrap().push(a);
         r
     };

@@ -7,6 +7,8 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use crate::naming::{self, Signature};
+
 const CRC_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
@@ -58,7 +60,11 @@ pub struct ZipCryptoProbe {
     header: [u8; 12],
     /// 加密头最后一个字节允许的值：CRC 高字节和修改时间高字节。不同程序写的不一样，两个都接受。
     checks: [u8; 2],
+    /// “仅存储”的文件：加密头之后的一小段密文，用来猜哪个密码更像对的。压缩过的文件为空。
+    sample: Vec<u8>,
 }
+
+const SAMPLE_SIZE: u64 = 4096;
 
 impl ZipCryptoProbe {
     /// 这个密码可能是对的。返回 false 时一定不对；返回 true 时还需正式验证。
@@ -75,6 +81,30 @@ impl ZipCryptoProbe {
         self.checks.contains(&last)
     }
 
+    /// 用这个密码解出的开头像不像正常文件。密码不对时解出来是均匀的随机数据；对的话通常有已知的文件头、
+    /// 开头有成片的 0，或字节分布明显不均匀。只用来排先后，不用来排除密码。
+    fn looks_structured(&self, password: &str) -> bool {
+        if self.sample.is_empty() {
+            return false;
+        }
+        let mut k = Keys::new(password.as_bytes());
+        for &c in &self.header {
+            k.decrypt(c);
+        }
+        let plain: Vec<u8> = self.sample.iter().map(|&c| k.decrypt(c)).collect();
+        if naming::detect(&plain) != Signature::None || plain.iter().take(64).filter(|&&b| b == 0).count() >= 4 {
+            return true;
+        }
+        if plain.len() < 1024 {
+            return false;
+        }
+        // 卡方检验：随机数据约为 255，标准差约 23
+        let mut counts = [0f64; 256];
+        plain.iter().for_each(|&b| counts[b as usize] += 1.0);
+        let expected = plain.len() as f64 / 256.0;
+        counts.iter().map(|c| (c - expected).powi(2) / expected).sum::<f64>() > 400.0
+    }
+
     /// 读出 zip 中央目录里第 index 项的加密头。这一项必须是 ZipCrypto 加密（不是 AES、不是强加密）的文件，
     /// 且解压后大小与 size 一致（用来确认和 7z.dll 的第 index 项是同一个文件）；否则返回 None，不做预检。
     pub fn read<S: Read + Seek>(s: &mut S, index: u32, size: Option<u64>) -> Option<ZipCryptoProbe> {
@@ -85,6 +115,15 @@ impl ZipCryptoProbe {
 /// 按预检筛掉一定不对的密码，保持原来的顺序。
 pub fn filter(probe: &ZipCryptoProbe, candidates: &[String]) -> Vec<String> {
     candidates.iter().filter(|c| probe.may_match(c)).cloned().collect()
+}
+
+/// 直接解压前挑密码用：通过预检的 ASCII 密码，解出的开头像正常文件的排在前面，其余保持原来的顺序。
+/// 非 ASCII 密码不做预检，拿来直接解压多半是白费，不列入。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn rank(probe: &ZipCryptoProbe, candidates: &[String]) -> Vec<String> {
+    let mut list: Vec<String> = candidates.iter().filter(|c| c.is_ascii() && probe.may_match(c)).cloned().collect();
+    list.sort_by_cached_key(|c| !probe.looks_structured(c));
+    list
 }
 
 fn u16_at(b: &[u8], i: usize) -> Option<u64> {
@@ -193,9 +232,10 @@ fn read_probe<S: Read + Seek>(s: &mut S, index: u32, size: Option<u64>) -> Optio
         }
         let data_start = local + shift + 30 + u16_at(&lh, 26)? + u16_at(&lh, 28)?;
         let header: [u8; 12] = read_exact_at(s, data_start, 12)?.try_into().ok()?;
+        let sample = if method == 0 { read_exact_at(s, data_start + 12, unpacked.min(SAMPLE_SIZE) as usize).unwrap_or_default() } else { Vec::new() };
         let by_crc = (crc >> 24) as u8;
         let by_time = (mtime >> 8) as u8;
-        return Some(ZipCryptoProbe { header, checks: [by_crc, if flags & 8 != 0 { by_time } else { by_crc }] });
+        return Some(ZipCryptoProbe { header, checks: [by_crc, if flags & 8 != 0 { by_time } else { by_crc }], sample });
     }
     None
 }
@@ -279,6 +319,36 @@ mod tests {
         assert!(passed < 200, "通过预检的错误密码太多：{passed}");
         // 非 ASCII 密码一律放行
         assert!(probe.may_match("密码"));
+    }
+
+    /// “仅存储”的文件：排在前面的错误密码碰巧通过预检时，像正常文件的那个仍排第一。
+    #[test]
+    fn ranks_structured_first() {
+        let noise = |n: usize| {
+            let mut x = 88172645463325252u64;
+            (0..n).map(move |_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+        };
+        let mut mp4 = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41".to_vec();
+        mp4.extend(noise(8000));
+        let mut sevenz = vec![0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 4];
+        sevenz.extend(noise(8000));
+        let text = "plain text ".repeat(500).into_bytes();
+        for content in [mp4, sevenz, text] {
+            let zip = make_zip("right", &content, 0);
+            let probe = ZipCryptoProbe::read(&mut Cursor::new(&zip), 0, Some(content.len() as u64)).unwrap();
+            let mut list: Vec<String> = (0..2000).map(|i| format!("pw{i}")).collect();
+            list.push("密码".into());
+            list.push("right".into());
+            let ranked = rank(&probe, &list);
+            assert!(ranked.len() > 1, "应有碰巧通过预检的错误密码");
+            assert_eq!(ranked[0], "right");
+            assert!(!ranked.contains(&"密码".to_string()));
+        }
     }
 
     /// Info-ZIP（zip -P）写的压缩包带数据描述符，校验字节取修改时间的高字节。
