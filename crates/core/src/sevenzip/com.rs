@@ -793,7 +793,8 @@ impl FolderTarget {
                     let item = &self.items[index as usize];
                     let attrs = item.attrib.map_or(0, windows_attrs);
                     st.finish(item.mtime, attrs);
-                    if by_name || st.looks_like_archive() {
+                    let after_video = |h: &Vec<u8>| crate::embedded::is_video(h) && crate::embedded::find_in_file(&path).is_some();
+                    if by_name || st.looks_like_archive() || st.head.as_ref().is_some_and(after_video) {
                         self.nested.push(path.clone());
                     }
                 } else {

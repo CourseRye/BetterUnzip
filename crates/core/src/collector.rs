@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::embedded;
 use crate::fileops::{full_path, path_key};
 use crate::models::{ArchiveItem, ArchiveRole, TEMP_FOLDER_PREFIX};
 use crate::naming::{self, natural_path_cmp, Signature};
@@ -66,7 +67,8 @@ fn name_of(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
-/// 判断文件是否需要作为压缩包处理：扩展名是压缩格式，或者文件开头就是压缩数据（扩展名被改过也能认出）。
+/// 判断文件是否需要作为压缩包处理：扩展名是压缩格式，或者文件开头就是压缩数据（扩展名被改过也能认出），
+/// 或者是后面拼了压缩包的视频。
 /// docx、apk 这类内部是 zip 结构的文件一律排除。
 pub fn is_archive(file: &Path) -> bool {
     let name = name_of(file);
@@ -76,7 +78,7 @@ pub fn is_archive(file: &Path) -> bool {
     if naming::is_archive_by_name(&name) {
         return true;
     }
-    naming::detect_file(file) != Signature::None
+    naming::detect_file(file) != Signature::None || embedded::find_in_file(file).is_some()
 }
 
 /// 把分卷归组，每组只保留首个分卷作为处理对象，并从所在目录补齐缺少的分卷。

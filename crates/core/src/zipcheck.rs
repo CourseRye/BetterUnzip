@@ -145,36 +145,99 @@ fn read_exact_at<S: Read + Seek>(s: &mut S, pos: u64, len: usize) -> Option<Vec<
     Some(buf)
 }
 
-/// 中央目录的位置：(起点, 大小, 项数, 整体偏移)。整体偏移是自解压程序等放在 zip 前面的数据长度。
-fn find_central_directory<S: Read + Seek>(s: &mut S) -> Option<(u64, u64, u64, u64)> {
+/// 中央目录的位置。
+pub(crate) struct CentralDirectory {
+    pub start: u64,
+    pub size: u64,
+    pub count: u64,
+    /// 目录里记的位置加上它才是文件里的真实位置：zip 前面拼了其他数据时不为 0。
+    /// 可能是“负数”（记的位置比实际大），所以一律用 wrapping_add。
+    pub shift: u64,
+    /// zip 的末尾（含注释）。
+    pub end: u64,
+}
+
+pub(crate) fn find_central_directory<S: Read + Seek>(s: &mut S) -> Option<CentralDirectory> {
     let len = s.seek(SeekFrom::End(0)).ok()?;
     let tail_len = len.min(22 + 65535);
     let tail = read_exact_at(s, len - tail_len, tail_len as usize)?;
     let pos = (0..=tail.len().checked_sub(22)?).rev().find(|&i| tail[i..i + 4] == *b"PK\x05\x06")?;
     let eocd = len - tail_len + pos as u64;
     let e = &tail[pos..];
-    let (disk, count, cd_size, cd_offset) = (u16_at(e, 4)?, u16_at(e, 10)?, u32_at(e, 12)?, u32_at(e, 16)?);
-    if count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+    let end = eocd + 22 + u16_at(e, 20)?;
+    let (disk, count, size, offset) = (u16_at(e, 4)?, u16_at(e, 10)?, u32_at(e, 12)?, u32_at(e, 16)?);
+    // 目录紧挨在结束记录前面，由此倒推真实位置
+    let locate = |record: u64, count, size: u64, offset: u64| {
+        let start = record.checked_sub(size)?;
+        Some(CentralDirectory { start, size, count, shift: start.wrapping_sub(offset), end })
+    };
+    if count == 0xFFFF || size == 0xFFFF_FFFF || offset == 0xFFFF_FFFF {
         // zip64：前面紧挨着 zip64 结束记录定位器
-        let loc = read_exact_at(s, eocd.checked_sub(20)?, 20)?;
+        let loc_pos = eocd.checked_sub(20)?;
+        let loc = read_exact_at(s, loc_pos, 20)?;
         if loc[..4] != *b"PK\x06\x07" {
             return None;
         }
-        let z = read_exact_at(s, u64_at(&loc, 8)?, 56)?;
-        if z[..4] != *b"PK\x06\x06" || u32_at(&z, 16)? != 0 {
-            return None;
+        // 前面拼了其他数据时，定位器里记的位置不对，改看紧挨在定位器前面的
+        for at in [Some(u64_at(&loc, 8)?), loc_pos.checked_sub(56)].into_iter().flatten() {
+            let Some(z) = read_exact_at(s, at, 56) else { continue };
+            if z[..4] == *b"PK\x06\x06" && u32_at(&z, 16)? == 0 {
+                return locate(at, u64_at(&z, 32)?, u64_at(&z, 40)?, u64_at(&z, 48)?);
+            }
         }
-        return Some((u64_at(&z, 48)?, u64_at(&z, 40)?, u64_at(&z, 32)?, 0));
+        return None;
     }
     if disk != 0 {
         return None;
     }
-    let shift = eocd.checked_sub(cd_offset + cd_size)?;
-    Some((cd_offset + shift, cd_size, count, shift))
+    locate(eocd, count, size, offset)
+}
+
+/// 目录里各项的本地头位置中最小的一个（目录里记的值，没有加 shift）。
+pub(crate) fn min_local_offset(cd: &[u8], count: u64) -> Option<u64> {
+    let mut p = 0usize;
+    let mut min = None;
+    for _ in 0..count {
+        let h = cd.get(p..p + 46)?;
+        if h[..4] != *b"PK\x01\x02" {
+            return None;
+        }
+        let (name_len, extra_len, comment_len) = (u16_at(h, 28)? as usize, u16_at(h, 30)? as usize, u16_at(h, 32)? as usize);
+        let extra = cd.get(p + 46 + name_len..p + 46 + name_len + extra_len)?;
+        let (_, local) = zip64_values(extra, u32_at(h, 24)?, u32_at(h, 20)?, u32_at(h, 42)?)?;
+        min = Some(min.map_or(local, |m: u64| m.min(local)));
+        p += 46 + name_len + extra_len + comment_len;
+    }
+    min
+}
+
+/// 解压后大小和本地头位置，用 zip64 扩展字段补上放不下的值。
+/// 扩展字段依次是解压后大小、压缩后大小、本地头位置，只有对应字段是 0xFFFFFFFF 时才出现。
+fn zip64_values(extra: &[u8], mut unpacked: u64, packed32: u64, mut local: u64) -> Option<(u64, u64)> {
+    let mut q = 0;
+    while q + 4 <= extra.len() {
+        let (id, n) = (u16_at(extra, q)?, u16_at(extra, q + 2)? as usize);
+        let data = extra.get(q + 4..q + 4 + n)?;
+        if id == 1 {
+            let mut r = 0;
+            if unpacked == 0xFFFF_FFFF {
+                unpacked = u64_at(data, r)?;
+                r += 8;
+            }
+            if packed32 == 0xFFFF_FFFF {
+                r += 8;
+            }
+            if local == 0xFFFF_FFFF {
+                local = u64_at(data, r)?;
+            }
+        }
+        q += 4 + n;
+    }
+    Some((unpacked, local))
 }
 
 fn read_probe<S: Read + Seek>(s: &mut S, index: u32, size: Option<u64>) -> Option<ZipCryptoProbe> {
-    let (cd_start, cd_size, count, shift) = find_central_directory(s)?;
+    let CentralDirectory { start: cd_start, size: cd_size, count, shift, .. } = find_central_directory(s)?;
     if index as u64 >= count || cd_size > 256 << 20 {
         return None;
     }
@@ -194,43 +257,22 @@ fn read_probe<S: Read + Seek>(s: &mut S, index: u32, size: Option<u64>) -> Optio
         let method = u16_at(h, 10)?;
         let mtime = u16_at(h, 12)?;
         let crc = u32_at(h, 16)?;
-        let mut unpacked = u32_at(h, 24)?;
-        let packed32 = u32_at(h, 20)?;
-        let mut local = u32_at(h, 42)?;
         let disk = u16_at(h, 34)?;
         // 加密但不是 AES（方法 99），也不是 PKWARE 强加密（标志位 6）
         if flags & 1 == 0 || flags & 0x40 != 0 || method == 99 || disk != 0 {
             return None;
         }
-        // zip64 扩展字段：依次是解压后大小、压缩后大小、本地头位置，只有对应字段是 0xFFFFFFFF 时才出现
         let extra = cd.get(p + 46 + name_len..p + 46 + name_len + extra_len)?;
-        let mut q = 0;
-        while q + 4 <= extra.len() {
-            let (id, n) = (u16_at(extra, q)?, u16_at(extra, q + 2)? as usize);
-            let data = extra.get(q + 4..q + 4 + n)?;
-            if id == 1 {
-                let mut r = 0;
-                if unpacked == 0xFFFF_FFFF {
-                    unpacked = u64_at(data, r)?;
-                    r += 8;
-                }
-                if packed32 == 0xFFFF_FFFF {
-                    r += 8;
-                }
-                if local == 0xFFFF_FFFF {
-                    local = u64_at(data, r)?;
-                }
-            }
-            q += 4 + n;
-        }
+        let (unpacked, local) = zip64_values(extra, u32_at(h, 24)?, u32_at(h, 20)?, u32_at(h, 42)?)?;
+        let local = local.wrapping_add(shift);
         if size.is_some_and(|sz| sz != unpacked) {
             return None;
         }
-        let lh = read_exact_at(s, local + shift, 30)?;
+        let lh = read_exact_at(s, local, 30)?;
         if lh[..4] != *b"PK\x03\x04" {
             return None;
         }
-        let data_start = local + shift + 30 + u16_at(&lh, 26)? + u16_at(&lh, 28)?;
+        let data_start = local + 30 + u16_at(&lh, 26)? + u16_at(&lh, 28)?;
         let header: [u8; 12] = read_exact_at(s, data_start, 12)?.try_into().ok()?;
         let sample = if method == 0 { read_exact_at(s, data_start + 12, unpacked.min(SAMPLE_SIZE) as usize).unwrap_or_default() } else { Vec::new() };
         let by_crc = (crc >> 24) as u8;

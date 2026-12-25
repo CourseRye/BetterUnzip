@@ -1,6 +1,7 @@
 //! BetterUnzip 的核心：找密码、解压、整理、任务队列。界面无关，可以单独测试。
 
 pub mod collector;
+pub mod embedded;
 pub mod engine;
 pub mod fileops;
 pub mod history;
