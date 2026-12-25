@@ -127,6 +127,15 @@ fn random_bytes(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+/// 结构正确的 mp4：ftyp 加一段 n 字节的 mdat。
+fn fake_mp4(n: usize) -> Vec<u8> {
+    let mut v = b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2".to_vec();
+    v.extend_from_slice(&(n as u32 + 8).to_be_bytes());
+    v.extend_from_slice(b"mdat");
+    v.extend(random_bytes(n, 5));
+    v
+}
+
 struct Env {
     settings: Arc<SettingsStore>,
     passwords: Arc<PasswordStore>,
@@ -487,6 +496,10 @@ fn nested_archives_match_scan() {
     make(&c.out("n/tree/v.7z"), &[&x], None, &["-v1k"]);
     c.write("n/tree/plain.txt", b"plain");
     c.write("n/tree/empty.bin", b"");
+    c.write("n/tree/普通视频.mp4", &fake_mp4(20_000));
+    let mut hidden = fake_mp4(20_000);
+    hidden.extend(fs::read(c.out("n/tree/a.zip")).unwrap());
+    c.write("n/tree/带压缩包.mp4", &hidden);
     let outer = make(&c.out("n/outer.7z"), &[&c.out("n/tree")], None, &[]);
     for mode in [LayoutMode::Tidy, LayoutMode::Flatten] {
         let temp = c.out(&format!("n/temp-{mode:?}"));
@@ -499,7 +512,7 @@ fn nested_archives_match_scan() {
         scanned.sort();
         found.sort();
         assert_eq!(scanned, found, "{mode:?} 认出的压缩包");
-        assert!(found.iter().any(|f| f.ends_with("改过名.abc")) && !found.iter().any(|f| f.ends_with(".docx")), "{found:?}");
+        assert!(found.iter().any(|f| f.ends_with("改过名.abc")) && found.iter().any(|f| f.ends_with("带压缩包.mp4")) && !found.iter().any(|f| f.ends_with(".docx")), "{found:?}");
         assert!(moved.iter().all(|p| p.is_file()), "移动后的路径应存在");
     }
 }
@@ -913,4 +926,42 @@ fn large_archives_quick_test() {
     }
     let left = fs::read_dir(c.out("in")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(TEMP_FOLDER_PREFIX));
     assert!(!left, "临时文件夹应删除");
+}
+
+/// 视频后面拼着压缩包：视频比 7-Zip 查找的范围（8 MB）长时也能解压，不管扩展名有没有改过。
+#[test]
+fn archive_after_video() {
+    let c = Ctx::new("video");
+    let text = c.write("src/说明.txt", "内容".as_bytes());
+    let data = c.write("src/data.bin", &random_bytes(300_000, 3));
+    let video = fake_mp4(9 << 20);
+    let inputs: &[&Path] = &[&text, &data];
+    let cases = [
+        ("zip", make(&c.out("raw/a.zip"), inputs, None, &["-tzip"]), None),
+        ("zip-ZipCrypto", make(&c.out("raw/b.zip"), inputs, Some("vpw"), &["-tzip", "-mem=ZipCrypto"]), Some("vpw")),
+        ("zip-AES", make(&c.out("raw/c.zip"), inputs, Some("vpw"), &["-tzip", "-mem=AES256"]), Some("vpw")),
+        ("7z", make(&c.out("raw/d.7z"), inputs, Some("vpw"), &[]), Some("vpw")),
+        ("7z-文件名加密", make(&c.out("raw/e.7z"), inputs, Some("vpw"), &["-mhe=on"]), Some("vpw")),
+    ];
+    let e = env(&c, |_| {});
+    e.passwords.add(&["w1", "w2", "vpw"].map(String::from));
+    for (name, raw, password) in cases {
+        let mut all = video.clone();
+        all.extend(fs::read(&raw).unwrap());
+        // 改成 .zip 的里面也可能是 7z，按内容识别
+        for ext in ["mp4", "zip"] {
+            let file = c.write(&format!("in/{name}-{ext}.{ext}"), &all);
+            let (s, items) = run(&e, &[file.clone()], ArchiveMode::Extract);
+            assert_eq!((s.success, s.total()), (1, 1), "{name}.{ext}：{:?}", items.iter().map(|i| i.result.clone()).collect::<Vec<_>>());
+            if let Some(pw) = password {
+                assert_eq!(items[0].result.password.as_deref(), Some(pw), "{name}.{ext}");
+            }
+            let out = c.out(&format!("in/{name}-{ext}"));
+            assert_eq!(fs::read(out.join("data.bin")).unwrap(), fs::read(&data).unwrap(), "{name}.{ext}");
+            assert_eq!(fs::read(out.join("说明.txt")).unwrap(), "内容".as_bytes(), "{name}.{ext}");
+        }
+    }
+    let plain = c.write("in/普通.mp4", &video);
+    assert!(!collector::is_archive(&plain), "普通视频不处理");
+    assert!(plain.is_file());
 }

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use crate::embedded;
 use crate::fileops;
 use crate::layout;
 use crate::models::{ArchiveItem, ArchiveMode, ArchiveResult, ResultKind, FAKE_PASSWORD, TEMP_FOLDER_PREFIX};
@@ -29,7 +30,8 @@ impl Processed {
 
 /// zip 文件名编码总是自动识别；识别不出时交给 7-Zip 按系统默认处理。
 pub fn resolve_code_page(file: &Path) -> Option<u32> {
-    let looks_zip = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) || naming::detect_file(file) == Signature::Zip;
+    let looks_zip = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) || naming::detect_file(file) == Signature::Zip
+        || embedded::find_in_file(file).is_some_and(|e| e.kind == Signature::Zip);
     if looks_zip { zipenc::detect(file) } else { None }
 }
 

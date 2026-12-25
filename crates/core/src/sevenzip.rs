@@ -10,6 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
 
+use crate::embedded::{self, OffsetReader};
 use crate::keys::{KeyProbe, KEY_CACHE};
 use crate::models::{ArchiveResult, ResultKind};
 
@@ -36,13 +37,19 @@ impl<T: Read + Seek + Send> ReadSeek for T {}
 #[derive(Clone, Debug)]
 pub struct Source {
     pub files: Vec<PathBuf>,
+    /// 压缩包在文件里的起点，拼在视频后面时不为 0。
+    start: u64,
 }
 
 static NUMBERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.\d{3,}$").unwrap());
 
 impl Source {
     pub fn new(files: &[PathBuf]) -> Self {
-        Self { files: files.to_vec() }
+        let start = match files {
+            [one] => embedded::find_in_file(one).map_or(0, |e| e.offset),
+            _ => 0,
+        };
+        Self { files: files.to_vec(), start }
     }
 
     pub fn first(&self) -> &Path {
@@ -58,7 +65,11 @@ impl Source {
         if self.is_numbered_split() {
             Ok(Box::new(ConcatReader::new(&self.files)?))
         } else {
-            Ok(Box::new(BufReader::with_capacity(1 << 16, File::open(self.first())?)))
+            let file = BufReader::with_capacity(1 << 16, File::open(self.first())?);
+            if self.start > 0 {
+                return Ok(Box::new(OffsetReader::new(file, self.start)?));
+            }
+            Ok(Box::new(file))
         }
     }
 
