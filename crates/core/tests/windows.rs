@@ -860,13 +860,12 @@ fn large_archives_quick_test() {
     use bu_core::models::ArchiveRole;
     use bu_core::processor;
     let c = Ctx::new("quicktest");
-    let content = random_bytes(64 << 20, 23);
+    // 只用 64 种字节：能压缩到约 75%。纯随机数据压不动，7-Zip 会改成仅存储，就测不到“压缩”的情况
+    let content: Vec<u8> = random_bytes(64 << 20, 23).iter().map(|b| b & 0x3F).collect();
     let big = c.write("src/big.bin", &content);
     let stop = Arc::new(AtomicBool::new(false));
     let sink: Arc<dyn Sink> = Arc::new(NoSink);
     let sz = sz();
-    let mut list = wrong("w", 300);
-    list.push("right2".into());
     let cases = [
         ("zip AES 仅存储", "a.zip", vec!["-tzip", "-mem=AES256", "-mx0"], true),
         ("zip AES 压缩", "b.zip", vec!["-tzip", "-mem=AES256", "-mx1"], true),
@@ -877,11 +876,17 @@ fn large_archives_quick_test() {
     ];
     for (name, file, opts, quick) in cases {
         let path = make(&c.out(&format!("in/{file}")), &[&big], Some("right2"), &opts);
+        let stored = opts.contains(&"-mx0");
+        assert_eq!(fs::metadata(&path).unwrap().len() < content.len() as u64, !stored, "{name}：压缩方式和预期不符");
+        // AES 的 zip 仅存储时只靠 2 字节校验，错误密码有 1/65536 会碰巧通过，少放几个避免测试偶发失败
+        let wrongs = wrong("w", if stored { 10 } else { 300 });
+        let mut list = wrongs.clone();
+        list.push("right2".into());
         let t = Instant::now();
         let got = sz.quick_candidate(&[path.clone()], &list, 1, &stop, sink.as_ref());
         let quick_ms = t.elapsed().as_millis();
         assert_eq!(got.as_deref(), quick.then_some("right2"), "{name}");
-        assert_eq!(sz.quick_candidate(&[path.clone()], &wrong("w", 300), 1, &stop, sink.as_ref()), None, "{name}：没有正确密码");
+        assert_eq!(sz.quick_candidate(&[path.clone()], &wrongs, 1, &stop, sink.as_ref()), None, "{name}：没有正确密码");
         let t = Instant::now();
         assert_eq!(find(&path, &list).password.as_deref(), Some("right2"), "{name}");
         println!("PERF {name} 64 MB：只试开头 {quick_ms} ms，完整验证 {} ms", t.elapsed().as_millis());
