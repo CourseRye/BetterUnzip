@@ -21,6 +21,8 @@ pub struct AppSettings {
     pub watch_folders: Vec<String>,
     pub window_width: u32,
     pub window_height: u32,
+    /// 窗口始终置顶。
+    pub pinned: bool,
 }
 
 impl Default for AppSettings {
@@ -34,6 +36,7 @@ impl Default for AppSettings {
             watch_folders: Vec::new(),
             window_width: 520,
             window_height: 640,
+            pinned: false,
         }
     }
 }

@@ -137,6 +137,11 @@ impl App {
         self.engine.enqueue(paths, source, ArchiveMode::Extract);
     }
 
+    /// 选择文件的对话框归主窗口所有：主窗口置顶时，对话框仍显示在它前面。
+    fn dialog(&self) -> rfd::FileDialog {
+        self.ui.window().with_winit_window(|w| rfd::FileDialog::new().set_parent(w)).unwrap_or_default()
+    }
+
     fn show_error(&self, message: &str) {
         self.ui.set_global_error(true);
         self.ui.set_global_message(message.into());
@@ -249,6 +254,7 @@ impl App {
 
     fn load_settings_into_ui(&self) {
         let s = self.settings.snapshot();
+        self.ui.set_pinned(s.pinned);
         self.ui.set_layout_index(if s.layout == LayoutMode::Flatten { 1 } else { 0 });
         self.ui.set_extract_nested(s.extract_nested);
         self.ui.set_filter_enabled(s.filter_enabled);
@@ -271,7 +277,7 @@ impl App {
     }
 
     fn pick_watch_folders(&self) -> bool {
-        let Some(picked) = rfd::FileDialog::new().set_title("选择要监视的文件夹").pick_folders() else { return false };
+        let Some(picked) = self.dialog().set_title("选择要监视的文件夹").pick_folders() else { return false };
         if picked.is_empty() {
             return false;
         }
@@ -317,7 +323,7 @@ impl App {
     }
 
     fn import_passwords(&self) {
-        let Some(files) = rfd::FileDialog::new()
+        let Some(files) = self.dialog()
             .set_title("导入密码")
             .add_filter("密码文件", &["txt", "ini", "json"])
             .add_filter("所有文件", &["*"])
@@ -351,7 +357,7 @@ impl App {
     }
 
     fn export_passwords(&self) {
-        let Some(path) = rfd::FileDialog::new().set_title("导出密码").set_file_name("BetterUnzip 密码本.txt").add_filter("文本文件", &["txt"]).save_file() else {
+        let Some(path) = self.dialog().set_title("导出密码").set_file_name("BetterUnzip 密码本.txt").add_filter("文本文件", &["txt"]).save_file() else {
             return;
         };
         match std::fs::write(&path, self.passwords.export_text()) {
@@ -381,7 +387,7 @@ fn wire(app: &Rc<App>) {
     let ui = &app.ui;
     let a = app.clone();
     ui.on_pick_files(move || {
-        if let Some(files) = rfd::FileDialog::new().set_title("选择要解压的文件").pick_files() {
+        if let Some(files) = a.dialog().set_title("选择要解压的文件").pick_files() {
             a.enqueue(files, TaskSource::User);
         }
     });
@@ -453,6 +459,12 @@ fn wire(app: &Rc<App>) {
     ui.on_open_extract_location(|row| platform::open_folder(Path::new(row.extract_path.as_str())));
     ui.on_open_source_location(|row| platform::show_in_explorer(Path::new(row.file_path.as_str())));
     ui.on_copy_text(|t| platform::copy_text(&t));
+
+    let a = app.clone();
+    ui.on_pin_toggled(move |on| {
+        a.settings.update(|s| s.pinned = on);
+        a.ui.set_pinned(on);
+    });
 
     // 设置：每项修改立即保存
     let a = app.clone();
