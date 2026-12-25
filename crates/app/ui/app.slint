@@ -4,6 +4,8 @@ import { Button, LineEdit, ListView, ProgressIndicator, Switch, ComboBox, TextEd
 global Icons {
     out property <string> font: "Segoe MDL2 Assets";
     out property <string> settings: "\u{E713}";
+    out property <string> pin: "\u{E718}";
+    out property <string> pinned: "\u{E840}";
     out property <string> back: "\u{E72B}";
     out property <string> drop: "\u{E896}";
     out property <string> close: "\u{E711}";
@@ -67,6 +69,31 @@ component IconButton inherits Rectangle {
     }
     ta := TouchArea {
         clicked => { root.clicked(); }
+    }
+}
+
+/// 可以选中的图标按钮；选中时用强调色和底色区分。
+component IconToggle inherits Rectangle {
+    in property <string> icon;
+    in property <string> icon-on;
+    in property <string> label;
+    in property <bool> checked;
+    callback toggled(bool);
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggled(!root.checked); }
+    width: 40px;
+    height: 32px;
+    border-radius: 4px;
+    background: root.checked || ta.has-hover ? Theme.hover : transparent;
+    IconText {
+        text: root.checked ? root.icon-on : root.icon;
+        color: root.checked ? Palette.accent-background : Palette.foreground;
+    }
+    ta := TouchArea {
+        clicked => { root.toggled(!root.checked); }
     }
 }
 
@@ -680,12 +707,16 @@ export component MainWindow inherits Window {
     preferred-width: 520px;
     preferred-height: 640px;
     background: Palette.background;
+    always-on-top: root.pinned;
     default-font-size: 14px;
     // 不指定时会回退到缺简体字的日文字体
     default-font-family: "Microsoft YaHei UI";
 
     // 0 首页，1 设置，2 密码本，3 关于
     in-out property <int> page: 0;
+    // 窗口始终置顶
+    in property <bool> pinned;
+    callback pin-toggled(bool);
     in property <bool> dragging;
     in-out property <string> global-message;
     in property <bool> global-error;
@@ -756,7 +787,7 @@ export component MainWindow inherits Window {
     }
 
     VerticalLayout {
-        // 标题行：子页面左边是返回，首页右边是设置
+        // 标题行：子页面左边是返回；右边是置顶，首页再加上设置
         HorizontalLayout {
         cross-axis-alignment: center;
             height: 48px;
@@ -774,6 +805,13 @@ export component MainWindow inherits Window {
                 font-weight: root.page == 0 ? 400 : 600;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+            }
+            IconToggle {
+                icon: Icons.pin;
+                icon-on: Icons.pinned;
+                label: "窗口置顶";
+                checked: root.pinned;
+                toggled(on) => { root.pin-toggled(on); }
             }
             if root.page == 0: IconButton {
                 icon: Icons.settings;

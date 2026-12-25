@@ -68,11 +68,14 @@ fn settings_persist_and_old_file() {
     store.update(|s| {
         s.layout = LayoutMode::Flatten;
         s.filter_rules.push("广告.*".into());
+        assert!(!s.pinned, "默认不置顶");
+        s.pinned = true;
     });
     let again = SettingsStore::new(&path).snapshot();
     assert_eq!(again.layout, LayoutMode::Flatten);
     assert_eq!(again.filter_rules.join("|"), "*.txt|*.html|广告.*");
     assert!(!again.filter_enabled);
+    assert!(again.pinned);
     assert!(std::fs::read_to_string(&path).unwrap().contains("\"Flatten\""), "枚举应以文本保存");
 
     // C# 版的设置文件：认得的项保留，其余用默认值
@@ -80,5 +83,6 @@ fn settings_persist_and_old_file() {
     std::fs::write(&old, r#"{"RunMode":"Test","ExtractNested":false,"Layout":"Tidy","WatchFolders":["D:\\dl"],"Unknown":1}"#).unwrap();
     let s = SettingsStore::new(&old).snapshot();
     assert!(!s.extract_nested);
+    assert!(!s.pinned, "旧设置文件没有这一项，按不置顶处理");
     assert_eq!(s.watch_folders, vec!["D:\\dl".to_string()]);
 }

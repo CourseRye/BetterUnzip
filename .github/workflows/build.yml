@@ -139,6 +139,11 @@ jobs:
               return found;
             }
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
+            [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint c);
+            // 扩展样式里的 WS_EX_TOPMOST
+            public static bool Topmost(IntPtr h) { return (GetWindowLong(h, -20) & 8) != 0; }
+            public static IntPtr Owner(IntPtr h) { return GetWindow(h, 4); }
             [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
             public static IntPtr Tray() { return FindWindow("BetterUnzipTray", null); }
             public static bool Visible(IntPtr h) { return IsWindowVisible(h); }
@@ -180,6 +185,7 @@ jobs:
               throw "点「$label」后没有弹出选择框"
             }
             "「$label」弹出了选择框：$($dlg.Current.Name)"
+            if ([Mouse]::Owner($dh) -ne $h) { throw "选择框应归主窗口所有，否则置顶时会被主窗口挡住" }
             # 像人一样操作：选择框打开时光标就在文件名框里，直接输入路径再按回车
             [Win]::SetForegroundWindow($dh) | Out-Null
             Start-Sleep -Milliseconds 800
@@ -191,6 +197,23 @@ jobs:
             if ([Mouse]::FindDialog($p.Id) -ne [IntPtr]::Zero) { Shot "dialog-stuck-$label"; throw "按回车后选择框没有关闭" }
             Start-Sleep -Seconds 2
           }
+          # 置顶：默认不置顶；点图钉后窗口置顶，并记进设置
+          function WaitTopmost($hwnd, $want, $when) {
+            $t = [Diagnostics.Stopwatch]::StartNew()
+            while ($t.ElapsedMilliseconds -lt 5000) { if ([Mouse]::Topmost($hwnd) -eq $want) { "$when：置顶=$want"; return }; Start-Sleep -Milliseconds 200 }
+            throw "$when：置顶状态应为 $want"
+          }
+          function TogglePin($from) {
+            $pin = $from.FindFirst($TS::Descendants, (ByName "窗口置顶"))
+            if ($null -eq $pin) { throw "找不到图钉" }
+            $pin.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+          }
+          WaitTopmost $h $false "首次启动"
+          TogglePin $root
+          WaitTopmost $h $true "点图钉后"
+          Shot "pinned-settings"
+          if (-not ((Get-Content "$app/data/settings.json" -Raw) -match '"Pinned":\s*true')) { throw "置顶状态没有保存" }
+          # 下面的导入、导出在置顶时进行，选择框不能被主窗口挡住
           Nav "密码本"; Shot "password"
           "imported-pw-1`nimported-pw-2" | Set-Content -Encoding utf8 "$work/import.txt"
           UseDialog "导入" "$work\import.txt"
@@ -223,6 +246,7 @@ jobs:
           [Mouse]::Post($tray, 0x8001, 0, 0x202) | Out-Null
           WaitVisible $true
           "单击托盘图标后窗口重新显示"
+          WaitTopmost $main $true "从托盘重新显示后"
           # 隐藏时再次运行 exe，窗口应弹出
           $p.Refresh(); $p.CloseMainWindow() | Out-Null
           WaitVisible $false
@@ -242,6 +266,18 @@ jobs:
           if (-not ($lines -match 'bad.7z.*"state":"Fail"')) { throw "bad.7z 应为失败" }
           if (-not ($lines -match '"password":"123"')) { throw "a.7z 应找到密码 123" }
           if (-not ($lines -match 'b.zip')) { throw "第二个实例转交的 b.zip 没有被处理" }
+
+          # 重新启动：恢复上次的置顶状态，再点一次图钉取消
+          $p = Start-Process -FilePath "$app/BetterUnzip.exe" -PassThru
+          $sw.Restart()
+          while ($sw.ElapsedMilliseconds -lt 30000) { $p.Refresh(); if ($p.MainWindowHandle -ne 0 -or $p.HasExited) { break }; Start-Sleep -Milliseconds 100 }
+          $h2 = $p.MainWindowHandle
+          WaitTopmost $h2 $true "重新启动后"
+          TogglePin ($AE::FromHandle($h2))
+          WaitTopmost $h2 $false "再点图钉后"
+          [Mouse]::Post([Mouse]::Tray(), 0x111, 2, 0) | Out-Null
+          if (-not $p.WaitForExit(10000)) { Stop-Process -Id $p.Id -Force; throw "重新启动后退出失败" }
+          if (-not ((Get-Content "$app/data/settings.json" -Raw) -match '"Pinned":\s*false')) { throw "取消置顶没有保存" }
           Remove-Item -Recurse -Force "$app/data"
 
       - uses: actions/upload-artifact@v4
