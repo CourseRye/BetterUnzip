@@ -288,16 +288,23 @@ impl SevenZip {
         }
     }
 
-    /// 大的 ZipCrypto 加密 zip（最小的加密文件也不小于 min_size）：返回第一个通过预检的密码，用来直接解压、
-    /// 顺带验证密码，省掉单独验证时整读一遍文件。其他情况返回 None。
-    pub fn quick_candidate(&self, files: &[PathBuf], candidates: &[String], min_size: u64, stop: &Arc<AtomicBool>) -> Option<String> {
+    /// 大的压缩包（最小的加密文件也不小于 min_size）：每个密码只试解开头一小段，返回第一个没出错的，用来直接解压、
+    /// 顺带验证密码，省掉单独验证时整读一遍文件。没有这样的密码，或试开头分辨不出对错时返回 None。
+    pub fn quick_candidate(
+        &self,
+        files: &[PathBuf],
+        candidates: &[String],
+        min_size: u64,
+        stop: &Arc<AtomicBool>,
+        sink: &dyn Sink,
+    ) -> Option<String> {
         #[cfg(windows)]
         {
-            com::quick_candidate(self.create, &Source::new(files), candidates, min_size, stop)
+            com::quick_candidate(self.create, &Source::new(files), candidates, min_size, stop, sink)
         }
         #[cfg(not(windows))]
         {
-            let _ = (files, candidates, min_size, stop);
+            let _ = (files, candidates, min_size, stop, sink);
             None
         }
     }

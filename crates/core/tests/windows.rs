@@ -823,7 +823,8 @@ fn zipcrypto_direct_extract() {
     use bu_core::processor;
     use bu_core::zipcheck::ZipCryptoProbe;
     let c = Ctx::new("zipdirect");
-    let content = random_bytes(8 << 20, 11);
+    // 比“只试开头”的长度大，这样碰巧通过预检的错误密码才会真的拿去解压
+    let content = random_bytes(40 << 20, 11);
     let big = c.write("src/big.bin", &content);
     let zip = make(&c.out("in/big.zip"), &[&big], Some("right1"), &["-tzip", "-mem=ZipCrypto", "-mx0"]);
     let probe = ZipCryptoProbe::read(&mut fs::File::open(&zip).unwrap(), 0, Some(content.len() as u64)).expect("应能读出加密头");
@@ -834,8 +835,8 @@ fn zipcrypto_direct_extract() {
     let stop = Arc::new(AtomicBool::new(false));
     let sink: Arc<dyn Sink> = Arc::new(NoSink);
     let sz = sz();
-    assert_eq!(sz.quick_candidate(&[zip.clone()], &["x".into(), decoy.clone(), "right1".into()], 1, &stop).as_deref(), Some(decoy.as_str()));
-    assert_eq!(sz.quick_candidate(&[zip.clone()], &["right1".into()], u64::MAX, &stop), None, "小于门槛不直接解压");
+    assert_eq!(sz.quick_candidate(&[zip.clone()], &["x".into(), decoy.clone(), "right1".into()], 1, &stop, sink.as_ref()).as_deref(), Some(decoy.as_str()));
+    assert_eq!(sz.quick_candidate(&[zip.clone()], &["right1".into()], u64::MAX, &stop, sink.as_ref()), None, "小于门槛不直接解压");
     for (name, list) in [("先猜错", vec![decoy.clone(), "w".into(), "right1".into()]), ("直接猜对", vec!["right1".into(), decoy.clone()])] {
         let t = Instant::now();
         let p = processor::process_with(&sz, &item, &list, &s, ArchiveMode::Extract, &stop, &sink, 1);
@@ -851,4 +852,60 @@ fn zipcrypto_direct_extract() {
     let p = processor::process_with(&sz, &item, &[decoy.clone(), "w".into()], &s, ArchiveMode::Extract, &stop, &sink, 1);
     assert_eq!(p.result.kind, ResultKind::WrongPassword);
     c.no_temp_left();
+}
+
+/// 大文件只试解开头就能选出密码，不用整读一遍，不限于 ZipCrypto 的 zip。
+#[test]
+fn large_archives_quick_test() {
+    use bu_core::models::ArchiveRole;
+    use bu_core::processor;
+    let c = Ctx::new("quicktest");
+    let content = random_bytes(64 << 20, 23);
+    let big = c.write("src/big.bin", &content);
+    let stop = Arc::new(AtomicBool::new(false));
+    let sink: Arc<dyn Sink> = Arc::new(NoSink);
+    let sz = sz();
+    let mut list = wrong("w", 300);
+    list.push("right2".into());
+    let cases = [
+        ("zip AES 仅存储", "a.zip", vec!["-tzip", "-mem=AES256", "-mx0"], true),
+        ("zip AES 压缩", "b.zip", vec!["-tzip", "-mem=AES256", "-mx1"], true),
+        ("zip ZipCrypto 压缩", "c.zip", vec!["-tzip", "-mem=ZipCrypto", "-mx1"], true),
+        ("7z 压缩", "d.7z", vec!["-t7z", "-mx1"], true),
+        // 仅存储的加密 7z 没有密码校验，试开头分辨不出来，应退回完整验证
+        ("7z 仅存储", "e.7z", vec!["-t7z", "-mx0"], false),
+    ];
+    for (name, file, opts, quick) in cases {
+        let path = make(&c.out(&format!("in/{file}")), &[&big], Some("right2"), &opts);
+        let t = Instant::now();
+        let got = sz.quick_candidate(&[path.clone()], &list, 1, &stop, sink.as_ref());
+        let quick_ms = t.elapsed().as_millis();
+        assert_eq!(got.as_deref(), quick.then_some("right2"), "{name}");
+        assert_eq!(sz.quick_candidate(&[path.clone()], &wrong("w", 300), 1, &stop, sink.as_ref()), None, "{name}：没有正确密码");
+        let t = Instant::now();
+        assert_eq!(find(&path, &list).password.as_deref(), Some("right2"), "{name}");
+        println!("PERF {name} 64 MB：只试开头 {quick_ms} ms，完整验证 {} ms", t.elapsed().as_millis());
+
+        let item = ArchiveItem::new(path.clone(), ArchiveRole::Normal, vec![path.clone()]);
+        let p = processor::process_with(&sz, &item, &list, &AppSettings::default(), ArchiveMode::Extract, &stop, &sink, 1);
+        assert_eq!(p.result.password.as_deref(), Some("right2"), "{name}：{:?}", p.result);
+        let main = p.main.unwrap();
+        let out = bu_core::fileops::walk_files(&main);
+        assert_eq!(out.len(), 1, "{name}");
+        assert!(fs::read(&out[0]).unwrap() == content, "{name}：内容不对");
+        fs::remove_dir_all(&main).unwrap();
+
+        if quick {
+            // 改坏后半部分：完整验证会失败，只试开头仍能选出密码，说明没有整读
+            let mut data = fs::read(&path).unwrap();
+            let at = data.len() * 3 / 4;
+            data[at..at + 64].iter_mut().for_each(|b| *b ^= 0x5A);
+            fs::write(&path, &data).unwrap();
+            assert_eq!(sz.quick_candidate(&[path.clone()], &list, 1, &stop, sink.as_ref()).as_deref(), Some("right2"), "{name}：不应读到后半部分");
+            let p = processor::process_with(&sz, &item, &list, &AppSettings::default(), ArchiveMode::Extract, &stop, &sink, 1);
+            assert!(!p.result.is_success(), "{name}：损坏的文件不能算成功");
+        }
+    }
+    let left = fs::read_dir(c.out("in")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(TEMP_FOLDER_PREFIX));
+    assert!(!left, "临时文件夹应删除");
 }
