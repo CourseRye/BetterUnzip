@@ -798,7 +798,9 @@ fn watcher_folders_moved_in_and_existing() {
     // 刚要求处理已有的，就因为改动列表换了监视器：没处理完的交给新的，不会漏
     w.scan(&[two.clone(), outside.clone()]);
     let unfinished = w.take_unfinished();
-    assert_eq!(unfinished, vec![two.clone()], "不在监视范围内的不处理");
+    // 里面可能还有刚解压出的文件夹，下一轮会认出是自己解压的并跳过
+    assert!(unfinished.contains(&two), "没处理完的应能取出：{unfinished:?}");
+    assert!(!unfinished.iter().any(|p| p.starts_with(&outside)), "不在监视范围内的不处理：{unfinished:?}");
     drop(w);
     let w = start(&[one.clone(), two.clone()]);
     w.scan(&unfinished);
