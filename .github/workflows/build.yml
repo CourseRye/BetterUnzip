@@ -165,7 +165,7 @@ jobs:
           $TS = [System.Windows.Automation.TreeScope]
           function ByName($name) { New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name) }
           function ById($id) { New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, $id) }
-          function UseDialog($label, $path) {
+          function UseDialog($label, $path, [switch]$folder) {
             $btn = $root.FindFirst($TS::Descendants, (ByName $label))
             if ($null -eq $btn) { throw "找不到按钮 $label" }
             # 用真实的鼠标点击：UI 自动化的 Invoke 会让程序停在自动化调用里，弹出的模态框之后就查不到了
@@ -195,6 +195,9 @@ jobs:
             [System.Windows.Forms.SendKeys]::SendWait($path)
             Start-Sleep -Milliseconds 300
             [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+            # 选文件夹时，回车只是进入这个文件夹，还要点一次“选择文件夹”（对话框的确定按钮，编号 1）
+            Start-Sleep -Seconds 2
+            if ($folder -and [Mouse]::FindDialog($p.Id) -eq $dh) { [Mouse]::Post($dh, 0x111, 1, 0) | Out-Null }
             $t.Restart()
             while ([Mouse]::FindDialog($p.Id) -ne [IntPtr]::Zero -and $t.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 300 }
             if ([Mouse]::FindDialog($p.Id) -ne [IntPtr]::Zero) { Shot "dialog-stuck-$label"; throw "按回车后选择框没有关闭" }
@@ -314,7 +317,7 @@ jobs:
           [Win]::SetForegroundWindow($h) | Out-Null
           [Win]::GetWindowRect($h, [ref]$r) | Out-Null
           Nav "设置"
-          UseDialog "添加文件夹" "$work\watch2"
+          UseDialog "添加文件夹" "$work\watch2" -folder
           WaitFile "$w2/existing/新建文本文档.txt" "添加时已有的压缩包"
           if (@((Get-Content "$app/data/settings.json" -Raw | ConvertFrom-Json).WatchFolders).Count -ne 2) { throw "应监视 2 个文件夹" }
           Shot "watch"
