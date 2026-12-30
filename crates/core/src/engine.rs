@@ -380,7 +380,7 @@ impl Engine {
         let mut s = self.inner.settings.snapshot();
         let mode = batch.mode;
         let Some(sz) = self.seven_zip() else {
-            self.emit(generation, Event::Notice("找不到 7-Zip，请重新下载 BetterUnzip".into()));
+            self.emit(generation, Event::Notice("7-Zip 无法加载，请退出后重新打开 BetterUnzip".into()));
             return;
         };
         let stop = self.inner.state.lock().unwrap().stop_now.clone();

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bundled;
 mod platform;
 mod tray;
 
@@ -265,31 +266,39 @@ impl App {
 
     fn apply_watcher(&self) {
         let s = self.settings.snapshot();
-        // 先停掉旧的
-        self.watcher.borrow_mut().take();
+        // 先停掉旧的，还没处理完的交给新的
+        let unfinished = self.watcher.borrow_mut().take().map(|w| w.take_unfinished()).unwrap_or_default();
         if !s.watch_enabled {
             return;
         }
         let folders: Vec<PathBuf> = s.watch_folders.iter().map(PathBuf::from).collect();
         let paths = self.paths.clone();
         let w = FolderWatcher::start(&folders, self.engine.clone(), Duration::from_secs(2), 2, move |msg| log(&paths, &msg));
+        if let Some(w) = &w {
+            w.scan(&unfinished);
+        }
         *self.watcher.borrow_mut() = w;
     }
 
-    fn pick_watch_folders(&self) -> bool {
-        let Some(picked) = self.dialog().set_title("选择要监视的文件夹").pick_folders() else { return false };
-        if picked.is_empty() {
-            return false;
-        }
+    /// 选择并添加监视的文件夹，返回选中的；取消时为空。
+    fn pick_watch_folders(&self) -> Vec<PathBuf> {
+        let picked = self.dialog().set_title("选择要监视的文件夹（可多选）").pick_folders().unwrap_or_default();
         self.settings.update(|s| {
-            for f in picked {
+            for f in &picked {
                 let f = f.display().to_string();
                 if !s.watch_folders.iter().any(|x| x.eq_ignore_ascii_case(&f)) {
                     s.watch_folders.push(f);
                 }
             }
         });
-        true
+        picked
+    }
+
+    /// 刚添加的文件夹里原来就有的压缩包也解压。
+    fn scan_watch_folders(&self, folders: &[PathBuf]) {
+        if let Some(w) = self.watcher.borrow().as_ref() {
+            w.scan(folders);
+        }
     }
 
     // ---------- 密码本 ----------
@@ -490,19 +499,26 @@ fn wire(app: &Rc<App>) {
     // 打开开关时还没有文件夹，直接弹出选择框；取消就把开关关回去
     let a = app.clone();
     ui.on_watch_toggled(move |on| {
-        if on && a.settings.snapshot().watch_folders.is_empty() && !a.pick_watch_folders() {
-            a.ui.set_watch_enabled(false);
-            return;
+        let mut added = Vec::new();
+        if on && a.settings.snapshot().watch_folders.is_empty() {
+            added = a.pick_watch_folders();
+            if added.is_empty() {
+                a.ui.set_watch_enabled(false);
+                return;
+            }
         }
         a.settings.update(|s| s.watch_enabled = on);
         a.load_settings_into_ui();
         a.apply_watcher();
+        a.scan_watch_folders(&added);
     });
     let a = app.clone();
     ui.on_add_watch_folder(move || {
-        if a.pick_watch_folders() {
+        let added = a.pick_watch_folders();
+        if !added.is_empty() {
             a.load_settings_into_ui();
             a.apply_watcher();
+            a.scan_watch_folders(&added);
         }
     });
     let a = app.clone();
@@ -629,7 +645,9 @@ fn main() {
     let history = Arc::new(HistoryStore::new(&paths.history_file()));
     // 算过的 7z 密钥存在 data 文件夹，下次直接用
     bu_core::keys::KEY_CACHE.use_file(&paths.key_cache_file());
-    let engine = Engine::new(settings.clone(), passwords_store.clone(), history.clone(), &paths.seven_zip_dll(), |ev| {
+    let unpacked = bundled::unpack(&paths);
+    let dll = unpacked.as_ref().cloned().unwrap_or_default();
+    let engine = Engine::new(settings.clone(), passwords_store.clone(), history.clone(), &dll, |ev| {
         let _ = slint::invoke_from_event_loop(move || with_app(|a| a.handle(ev)));
     });
 
@@ -637,7 +655,7 @@ fn main() {
     let s = settings.snapshot();
     ui.window().set_size(slint::LogicalSize::new(s.window_width.max(420) as f32, s.window_height.max(480) as f32));
     ui.set_version(env!("CARGO_PKG_VERSION").into());
-    ui.set_seven_zip_version(bu_core::sevenzip::dll_version(&paths.seven_zip_dll()).into());
+    ui.set_seven_zip_version(bu_core::sevenzip::dll_version(&dll).into());
 
     let app = Rc::new(App {
         ui: ui.clone_strong(),
@@ -665,8 +683,9 @@ fn main() {
     wire(&app);
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     app.apply_watcher();
-    if !std::path::Path::new(&paths.seven_zip_dll()).is_file() {
-        app.show_error("找不到 7-Zip，请重新下载 BetterUnzip");
+    if let Err(e) = unpacked {
+        log(&paths, &format!("释放 7z.dll 失败：{e}"));
+        app.show_error("7-Zip 释放失败，检查磁盘空间和安全软件后重新打开");
     }
 
     // 点 × 只隐藏到托盘，任务和监控照常进行；从托盘菜单「退出」才真正退出

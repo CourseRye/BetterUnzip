@@ -27,19 +27,22 @@ jobs:
         run: |
           cargo build -p betterunzip --release
           $out = "artifacts/BetterUnzip"
-          New-Item -ItemType Directory -Force -Path "$out/7-Zip" | Out-Null
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item target/release/BetterUnzip.exe $out/
-          Copy-Item 7-Zip/7z.dll, 7-Zip/License.txt "$out/7-Zip/"
 
       - name: 检查产物
         shell: pwsh
         run: |
-          foreach ($f in @("BetterUnzip.exe", "7-Zip\7z.dll", "7-Zip\License.txt")) {
-            if (-not (Test-Path "artifacts/BetterUnzip/$f")) { throw "缺少 $f" }
-          }
+          if (-not (Test-Path "artifacts/BetterUnzip/BetterUnzip.exe")) { throw "缺少 BetterUnzip.exe" }
+          # 只发一个 exe：不能依赖要另外安装的 VC++ 运行库
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe" | Select-Object -Last 1
+          $deps = & $dumpbin.FullName /nologo /dependents artifacts/BetterUnzip/BetterUnzip.exe | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
+          "依赖的 dll：$($deps -join ', ')"
+          if (-not ($deps -match '^kernel32\.dll$')) { throw "没有读到依赖列表" }
+          if ($deps -match '^(vcruntime|msvcp|api-ms-win-crt|ucrtbase)') { throw "exe 依赖 VC++ 运行库" }
           Get-ChildItem artifacts/BetterUnzip -Recurse -File | ForEach-Object { "{0,10:N0}  {1}" -f $_.Length, $_.FullName.Substring((Resolve-Path artifacts/BetterUnzip).Path.Length + 1) }
           Get-ChildItem artifacts/BetterUnzip -Recurse -File | Measure-Object -Property Length -Sum | ForEach-Object { "PERF 产物共 $($_.Count) 个文件，$([math]::Round($_.Sum / 1MB, 1)) MB" }
-          "PERF 产物共 $(@(Get-ChildItem artifacts/BetterUnzip -Directory).Count) 个文件夹"
 
       - name: 启动与端到端测试
         shell: pwsh
@@ -267,6 +270,22 @@ jobs:
           if (-not ($lines -match '"password":"123"')) { throw "a.7z 应找到密码 123" }
           if (-not ($lines -match 'b.zip')) { throw "第二个实例转交的 b.zip 没有被处理" }
 
+          # exe 自带的 7z.dll 释放到了 data；换成别的内容后，重新启动应恢复成自带的
+          $dllHash = (Get-FileHash "7-Zip/7z.dll").Hash
+          $unpacked = "$app/data/7-Zip/7z.dll"
+          if ((Get-FileHash $unpacked).Hash -ne $dllHash) { throw "释放的 7z.dll 内容不对" }
+          if (-not (Test-Path "$app/data/7-Zip/License.txt")) { throw "没有释放 7-Zip 的许可" }
+          "old" | Set-Content $unpacked
+
+          # 先设好一个监视的文件夹，重新启动后再从界面添加第二个
+          $w1 = New-Item -ItemType Directory -Force -Path "$work/watch1"
+          $w2 = New-Item -ItemType Directory -Force -Path "$work/watch2/sub/deep"
+          $sample = "test-assets/解压删除原文件测试.zip"
+          Copy-Item $sample "$w2/existing.zip"
+          $cfg = Get-Content "$app/data/settings.json" -Raw | ConvertFrom-Json
+          $cfg.WatchEnabled = $true; $cfg.WatchFolders = @("$w1")
+          $cfg | ConvertTo-Json | Set-Content -Encoding utf8 "$app/data/settings.json"
+
           # 重新启动：恢复上次的置顶状态，再点一次图钉取消
           $p = Start-Process -FilePath "$app/BetterUnzip.exe" -PassThru
           $sw.Restart()
@@ -275,6 +294,30 @@ jobs:
           WaitTopmost $h2 $true "重新启动后"
           TogglePin ($AE::FromHandle($h2))
           WaitTopmost $h2 $false "再点图钉后"
+          if ((Get-FileHash $unpacked).Hash -ne $dllHash) { throw "重新启动后 7z.dll 没有恢复" }
+
+          # 自动解压：把装着压缩包的文件夹整个移进第一个监视的文件夹
+          function WaitFile($path, $what) {
+            $t = [Diagnostics.Stopwatch]::StartNew()
+            while ($t.ElapsedMilliseconds -lt 30000) { if (Test-Path $path) { "$what：已解压"; return }; Start-Sleep -Milliseconds 300 }
+            Get-ChildItem "$work" -Recurse | ForEach-Object FullName
+            if (Test-Path "$app/data/error.log") { Get-Content "$app/data/error.log" }
+            throw "$what：没有解压"
+          }
+          New-Item -ItemType Directory -Force -Path "$work/outside/pack/inner" | Out-Null
+          Copy-Item $sample "$work/outside/pack/inner/moved.zip"
+          Move-Item "$work/outside/pack" "$w1/pack"
+          WaitFile "$w1/pack/inner/moved/新建文本文档.txt" "整个移进来的文件夹"
+          # 从界面添加第二个文件夹，里面已有的压缩包也解压
+          $h = $h2
+          $root = $AE::FromHandle($h)
+          [Win]::SetForegroundWindow($h) | Out-Null
+          [Win]::GetWindowRect($h, [ref]$r) | Out-Null
+          Nav "设置"
+          UseDialog "添加文件夹" "$work\watch2"
+          WaitFile "$w2/existing/新建文本文档.txt" "添加时已有的压缩包"
+          if (@((Get-Content "$app/data/settings.json" -Raw | ConvertFrom-Json).WatchFolders).Count -ne 2) { throw "应监视 2 个文件夹" }
+          Shot "watch"
           [Mouse]::Post([Mouse]::Tray(), 0x111, 2, 0) | Out-Null
           if (-not $p.WaitForExit(10000)) { Stop-Process -Id $p.Id -Force; throw "重新启动后退出失败" }
           if (-not ((Get-Content "$app/data/settings.json" -Raw) -match '"Pinned":\s*false')) { throw "取消置顶没有保存" }
@@ -286,10 +329,6 @@ jobs:
           name: screens
           path: artifacts/screens/
           if-no-files-found: ignore
-
-      - name: 打包
-        shell: pwsh
-        run: Compress-Archive -Path artifacts/BetterUnzip/* -DestinationPath artifacts/BetterUnzip-win-x64.zip
 
       - uses: actions/upload-artifact@v4
         with:
@@ -315,7 +354,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           make_latest: true
           files: |
-            artifacts/BetterUnzip-win-x64.zip
+            artifacts/BetterUnzip/BetterUnzip.exe
           name: BetterUnzip v${{ steps.ver.outputs.version }}
           # 每次发布前更新这个文件里的“本版更新”
           body_path: .github/release-notes.md

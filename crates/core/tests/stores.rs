@@ -86,3 +86,21 @@ fn settings_persist_and_old_file() {
     assert!(!s.pinned, "旧设置文件没有这一项，按不置顶处理");
     assert_eq!(s.watch_folders, vec!["D:\\dl".to_string()]);
 }
+
+#[test]
+fn ensure_file_replaces_only_when_different() {
+    let dir = std::env::temp_dir().join(format!("bu-ensure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("7-Zip").join("7z.dll");
+    bu_core::fileops::ensure_file(&file, b"new").unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"new", "没有时写入");
+    let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    bu_core::fileops::ensure_file(&file, b"new").unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), time, "一致时不写");
+    std::fs::write(&file, b"old").unwrap();
+    bu_core::fileops::ensure_file(&file, b"new").unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"new", "不同时替换");
+    assert_eq!(std::fs::read_dir(dir.join("7-Zip")).unwrap().count(), 1, "不留临时文件");
+    let _ = std::fs::remove_dir_all(&dir);
+}
