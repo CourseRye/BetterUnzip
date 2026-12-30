@@ -764,6 +764,54 @@ fn watcher_with_subfolders() {
     let _ = &e.settings;
 }
 
+/// 多个文件夹、整个文件夹移进来、添加时已有的压缩包。
+#[test]
+fn watcher_folders_moved_in_and_existing() {
+    let c = Ctx::new("watch-dirs");
+    let zip = repo().join("test-assets").join("解压删除原文件测试.zip");
+    let put = |dir: PathBuf| {
+        fs::create_dir_all(&dir).unwrap();
+        fs::copy(&zip, dir.join("w.zip")).unwrap();
+        dir.join("w").join("新建文本文档.txt")
+    };
+    let (one, two) = (c.out("one"), c.out("two"));
+    fs::create_dir_all(&one).unwrap();
+    let old = put(two.join("原有").join("里层"));
+    let e = env(&c, |_| {});
+    let start = |folders: &[PathBuf]| FolderWatcher::start(folders, e.engine.clone(), Duration::from_millis(200), 1, |m| panic!("{m}")).unwrap();
+    let w = start(&[one.clone(), two.clone()]);
+
+    // 只是开始监视，不处理原来就有的
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(e.history.recent().is_empty(), "没有 scan 时不应处理已有的压缩包");
+
+    // 在别处准备好两层文件夹，整个移进第一个文件夹
+    let outside = c.out("outside");
+    put(outside.join("甲"));
+    put(outside.join("甲").join("乙"));
+    fs::rename(outside.join("甲"), one.join("甲")).unwrap();
+    let (s, _) = wait(&e, |_, _| {});
+    assert_eq!(s.success, 2, "移进来的文件夹里两个压缩包都应解压");
+    assert!(one.join("甲").join("w").join("新建文本文档.txt").is_file());
+    assert!(one.join("甲").join("乙").join("w").join("新建文本文档.txt").is_file());
+
+    // 刚要求处理已有的，就因为改动列表换了监视器：没处理完的交给新的，不会漏
+    w.scan(&[two.clone(), outside.clone()]);
+    let unfinished = w.take_unfinished();
+    // 里面可能还有刚解压出的文件夹，下一轮会认出是自己解压的并跳过
+    assert!(unfinished.contains(&two), "没处理完的应能取出：{unfinished:?}");
+    assert!(!unfinished.iter().any(|p| p.starts_with(&outside)), "不在监视范围内的不处理：{unfinished:?}");
+    drop(w);
+    let w = start(&[one.clone(), two.clone()]);
+    w.scan(&unfinished);
+    let (s, _) = wait(&e, |_, _| {});
+    assert_eq!(s.success, 1);
+    assert!(old.is_file(), "子文件夹里已有的压缩包应解压");
+
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(e.history.recent().len(), 3, "不应重复处理");
+}
+
 #[test]
 fn single_instance_forwards() {
     let name = format!("BetterUnzipTest{}", std::process::id());

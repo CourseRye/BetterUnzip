@@ -286,14 +286,13 @@ pub fn delete_to_recycle_bin_with_timeout(paths: &[PathBuf], timeout: std::time:
 /// 程序数据目录。默认放在程序目录的 data 下；不可写时改用 %LOCALAPPDATA%\BetterUnzip。
 #[derive(Clone, Debug)]
 pub struct AppPaths {
-    pub app_dir: PathBuf,
     pub data_dir: PathBuf,
 }
 
 impl AppPaths {
-    pub fn new(data_dir: PathBuf, app_dir: PathBuf) -> Self {
+    pub fn new(data_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&data_dir);
-        Self { app_dir, data_dir }
+        Self { data_dir }
     }
 
     pub fn settings_file(&self) -> PathBuf {
@@ -314,8 +313,9 @@ impl AppPaths {
     pub fn key_cache_file(&self) -> PathBuf {
         self.data_dir.join("7z-keys.txt")
     }
-    pub fn seven_zip_dll(&self) -> PathBuf {
-        self.app_dir.join("7-Zip").join("7z.dll")
+    /// exe 自带的 7-Zip 释放到这里。
+    pub fn seven_zip_dir(&self) -> PathBuf {
+        self.data_dir.join("7-Zip")
     }
 
     pub fn create_default() -> Self {
@@ -324,10 +324,10 @@ impl AppPaths {
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
         if is_writable(&app_dir) {
-            return Self::new(app_dir.join("data"), app_dir);
+            return Self::new(app_dir.join("data"));
         }
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        Self::new(local.join(APP_NAME), app_dir)
+        Self::new(local.join(APP_NAME))
     }
 }
 
@@ -340,6 +340,22 @@ fn is_writable(dir: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// 让文件的内容与 content 一致：已经一致就不写；不一致时先写临时文件再替换。
+pub fn ensure_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    if fs::read(path).is_ok_and(|old| old == content) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let done = fs::write(&temp, content).and_then(|()| fs::rename(&temp, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    done
 }
 
 /// 写入 JSON：先写临时文件再替换，避免断电或崩溃导致文件损坏。

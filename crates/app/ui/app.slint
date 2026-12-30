@@ -494,11 +494,13 @@ component SettingsPage inherits Rectangle {
                         }
                         HorizontalLayout {
         cross-axis-alignment: center;
-                            alignment: start;
+                            spacing: 12px;
+                            padding-right: 8px;
                             Button {
                                 text: "添加文件夹";
                                 clicked => { root.add-watch-folder(); }
                             }
+                            Secondary { text: "包含子文件夹，里面已有的压缩包也会解压"; wrap: word-wrap; horizontal-stretch: 1; }
                         }
                     }
                 }
