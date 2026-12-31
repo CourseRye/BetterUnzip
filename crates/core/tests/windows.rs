@@ -881,6 +881,88 @@ fn watcher_waits_for_volumes() {
     assert_eq!(e.history.recent().len(), 2, "不应重复处理");
 }
 
+fn sz_with(zip_threads: usize) -> SevenZip {
+    let mut z = sz();
+    z.zip_threads = Some(zip_threads);
+    z
+}
+
+fn extract_by(z: &SevenZip, file: &Path, password: &str, out: &Path) -> (bu_core::models::ArchiveResult, Vec<String>) {
+    let (r, nested) = z.extract(&[file.to_path_buf()], password, out, &["*.skip".into()], None, Arc::new(AtomicBool::new(false)), Arc::new(NoSink));
+    let mut nested: Vec<String> = nested.iter().map(|p| p.strip_prefix(out).unwrap().to_string_lossy().to_string()).collect();
+    nested.sort();
+    (r, nested)
+}
+
+/// 几个线程一起解压 zip，结果应与单线程完全一样。
+#[test]
+fn parallel_zip_matches_single() {
+    let c = Ctx::new("parallel");
+    let x = c.write("x.txt", b"x");
+    for i in 0..300 {
+        c.write(&format!("tree/d{}/子{}/f{i}.txt", i % 7, i % 3), format!("内容 {i}").as_bytes());
+    }
+    for i in 0..5u64 {
+        c.write(&format!("tree/big{i}.bin"), &random_bytes(9_000_000 + i as usize, i + 1).iter().map(|b| b & 0x3F).collect::<Vec<_>>());
+    }
+    c.write("tree/a.skip", b"skip");
+    fs::create_dir_all(c.out("tree/空目录")).unwrap();
+    make(&c.out("tree/d1/inner.zip"), &[&x], None, &["-tzip"]);
+    make(&c.out("tree/inner2.7z"), &[&x], None, &[]);
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_577_934_246);
+    fs::File::options().write(true).open(c.out("tree/big1.bin")).unwrap().set_modified(old).unwrap();
+    let plain = make(&c.out("plain.zip"), &[&c.out("tree")], None, &["-tzip", "-mx1"]);
+    let aes = make(&c.out("aes.zip"), &[&c.out("tree")], Some("pw"), &["-tzip", "-mx1", "-mem=AES256"]);
+    for (name, file, password) in [("plain", &plain, FAKE_PASSWORD), ("aes", &aes, "pw")] {
+        let (one, many) = (c.out(&format!("{name}-1")), c.out(&format!("{name}-4")));
+        let (r1, n1) = extract_by(&sz_with(1), file, password, &one);
+        let (r4, n4) = extract_by(&sz_with(4), file, password, &many);
+        assert!(r1.is_success() && r4.is_success(), "{name} {r1:?} {r4:?}");
+        assert_eq!(listing(&one), listing(&many), "{name} 解出的内容");
+        assert_eq!(n1, n4, "{name} 认出的压缩包");
+        assert_eq!(n4.len(), 2);
+        assert!(!many.join("tree/a.skip").exists());
+    }
+    // 密码不对、数据损坏、中途停止
+    let (r, _) = extract_by(&sz_with(4), &aes, "wrong", &c.out("wrong"));
+    assert_eq!(r.kind, ResultKind::WrongPassword);
+    let mut data = fs::read(&plain).unwrap();
+    let middle = data.len() / 2;
+    data[middle..middle + 64].iter_mut().for_each(|b| *b ^= 0x55);
+    let bad = c.write("bad.zip", &data);
+    let (r, _) = extract_by(&sz_with(4), &bad, FAKE_PASSWORD, &c.out("bad"));
+    assert_eq!(r.kind, ResultKind::UnknownError, "{r:?}");
+    let stop = Arc::new(AtomicBool::new(true));
+    let (r, _) = sz_with(4).extract(&[plain], FAKE_PASSWORD, &c.out("stopped"), &[], None, stop, Arc::new(NoSink));
+    assert_eq!(r.kind, ResultKind::UserStopped);
+}
+
+/// 测速：同一个 zip 用不同的线程数解压，交替跑几次取中位数。
+#[test]
+fn perf_parallel_zip() {
+    let c = Ctx::new("perfzip");
+    for i in 0..8u64 {
+        c.write(&format!("large/{i}.bin"), &random_bytes(20 << 20, i + 1).iter().map(|b| b & 0x3F).collect::<Vec<_>>());
+    }
+    let zip = make(&c.out("large.zip"), &[&c.out("large")], None, &["-tzip", "-mx1"]);
+    let mut auto = sz();
+    auto.zip_threads = None;
+    let options = [("单线程", sz_with(1)), ("4 线程", sz_with(4)), ("自动", auto)];
+    let mut times = vec![Vec::new(); options.len()];
+    for round in 0..3 {
+        for (i, (_, z)) in options.iter().enumerate() {
+            let out = c.out(&format!("o-{round}-{i}"));
+            let t = Instant::now();
+            let (r, _) = extract_by(z, &zip, FAKE_PASSWORD, &out);
+            times[i].push(t.elapsed().as_millis());
+            assert!(r.is_success(), "{r:?}");
+            fs::remove_dir_all(&out).unwrap();
+        }
+    }
+    let text: Vec<String> = options.iter().zip(times).map(|(o, mut t)| { t.sort(); format!("{} {} ms", o.0, t[1]) }).collect();
+    println!("PERF zip 8 个 20 MB 文件：{}", text.join("，"));
+}
+
 /// 处理大压缩包时，硬盘允许就同时处理小的；同一批里小的排在前面。
 #[test]
 fn small_archives_do_not_wait_for_large() {

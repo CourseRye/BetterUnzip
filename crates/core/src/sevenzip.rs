@@ -266,6 +266,8 @@ pub fn dll_version(path: &Path) -> String {
 
 /// 已加载的 7z.dll。
 pub struct SevenZip {
+    /// 一个 zip 里的文件分给几个线程解压；None 表示自动：固态硬盘按 CPU 核数，其余 1 个。
+    pub zip_threads: Option<usize>,
     #[cfg(windows)]
     create: com::CreateObjectFn,
 }
@@ -275,7 +277,7 @@ impl SevenZip {
     pub fn load(dll: &Path) -> Option<SevenZip> {
         #[cfg(windows)]
         {
-            com::load(dll).map(|create| SevenZip { create })
+            com::load(dll).map(|create| SevenZip { zip_threads: None, create })
         }
         #[cfg(not(windows))]
         {
@@ -338,7 +340,7 @@ impl SevenZip {
     ) -> (ArchiveResult, Vec<PathBuf>) {
         #[cfg(windows)]
         {
-            com::extract(self.create, &Source::new(files), password, out_dir, exclude_rules, code_page, stop, sink)
+            com::extract(self.create, &Source::new(files), password, out_dir, exclude_rules, code_page, stop, sink, self.zip_threads)
         }
         #[cfg(not(windows))]
         {

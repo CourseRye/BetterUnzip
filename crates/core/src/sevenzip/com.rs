@@ -562,7 +562,7 @@ struct ExtractItem {
 /// 写到文件夹时的状态；为空表示只测试，不写文件。
 struct FolderTarget {
     root: PathBuf,
-    items: Vec<ExtractItem>,
+    items: Arc<Vec<ExtractItem>>,
     /// 解压到全新的空文件夹时，磁盘上有什么完全由我们自己写入，重名判断不必再去查磁盘。
     fresh: bool,
     /// 已经建好的文件夹、已经写出的文件（小写的完整路径）。
@@ -593,8 +593,22 @@ struct ExtractCallback {
     refs: AtomicU32,
     password: String,
     stop: Arc<AtomicBool>,
+    /// 几个线程一起解压时，一个出错其余的都停下来。
+    abort: Option<Arc<AtomicBool>>,
     sink: Option<Arc<dyn Sink>>,
     state: Mutex<ExtractState>,
+}
+
+impl ExtractCallback {
+    fn should_stop(&self) -> bool {
+        self.stop.load(Ordering::Relaxed) || self.abort.as_ref().is_some_and(|a| a.load(Ordering::Relaxed))
+    }
+
+    fn set_abort(&self) {
+        if let Some(a) = &self.abort {
+            a.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl ComObject for ExtractCallback {
@@ -655,7 +669,7 @@ unsafe extern "system" fn ex_set_completed(this: *mut c_void, value: *const u64)
             }
         }
     }
-    if cb.stop.load(Ordering::Relaxed) { E_ABORT } else { S_OK }
+    if cb.should_stop() { E_ABORT } else { S_OK }
 }
 
 unsafe extern "system" fn ex_prepare(_: *mut c_void, _: i32) -> HRESULT {
@@ -667,7 +681,7 @@ unsafe extern "system" fn ex_get_stream(this: *mut c_void, index: u32, out: *mut
     if !out.is_null() {
         *out = null_mut();
     }
-    if cb.stop.load(Ordering::Relaxed) {
+    if cb.should_stop() {
         return E_ABORT;
     }
     let mut st = cb.state.lock().unwrap();
@@ -686,6 +700,7 @@ unsafe extern "system" fn ex_get_stream(this: *mut c_void, index: u32, out: *mut
         Err(e) => {
             let path = t.items[index as usize].path.clone();
             t.io_error.get_or_insert(format!("无法写入 {path}：{e}"));
+            cb.set_abort();
             E_ABORT
         }
     }
@@ -698,6 +713,7 @@ unsafe extern "system" fn ex_set_result(this: *mut c_void, result: i32) -> HRESU
     let index = st.current_index;
     if result != op::OK && st.first_error.is_none() {
         st.first_error = Some((index, result));
+        cb.set_abort();
     }
     if let Some(t) = st.target.as_mut() {
         t.finish_current(result == op::OK);
@@ -706,6 +722,21 @@ unsafe extern "system" fn ex_set_result(this: *mut c_void, result: i32) -> HRESU
 }
 
 impl FolderTarget {
+    fn new(root: PathBuf, items: Arc<Vec<ExtractItem>>, fresh: bool) -> FolderTarget {
+        let dirs = std::iter::once(Self::key(&root)).collect();
+        FolderTarget {
+            root,
+            items,
+            fresh,
+            dirs,
+            files: Default::default(),
+            folder_times: Vec::new(),
+            nested: Vec::new(),
+            current: None,
+            io_error: None,
+        }
+    }
+
     fn key(p: &Path) -> String {
         p.to_string_lossy().to_lowercase()
     }
@@ -807,14 +838,28 @@ impl FolderTarget {
             release(stream as *mut c_void);
         }
     }
+}
 
-    fn apply_folder_times(&self) {
-        for (dir, t) in &self.folder_times {
-            // FILE_FLAG_BACKUP_SEMANTICS 才能打开文件夹；FILE_WRITE_ATTRIBUTES 足够改时间
-            if let Ok(f) = OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(dir) {
-                set_basic_info(&f, Some(*t), 0);
-            }
-        }
+/// 读出一项的路径、时间、属性；没有名字的用 default_name。
+fn read_item(archive: *mut c_void, i: u32, default_name: String) -> ExtractItem {
+    // 只借用，不关闭
+    let a = std::mem::ManuallyDrop::new(NativeArchive { obj: archive });
+    let path = a.read_string(i, KPID_PATH).unwrap_or_default();
+    let mut parts = super::safe_parts(&path);
+    if parts.is_empty() {
+        parts.push(if default_name.is_empty() { format!("未命名{}", i + 1) } else { default_name });
+    }
+    ExtractItem {
+        path: parts.join("\\"),
+        is_dir: a.read_bool(i, KPID_IS_DIR),
+        // tar 这类只有 Unix 权限的，换成带 Unix 扩展标记的属性
+        attrib: a
+            .read_u64(i, KPID_ATTRIB)
+            .map(|v| v as u32)
+            .or_else(|| a.read_u64(i, KPID_POSIX_ATTRIB).map(|m| ((m as u32 & 0xFFFF) << 16) | 0x8000)),
+        mtime: a.read_filetime(i, KPID_MTIME),
+        encrypted: a.read_bool(i, KPID_ENCRYPTED),
+        parts,
     }
 }
 
@@ -825,6 +870,7 @@ fn new_extract_callback(password: &str, stop: Arc<AtomicBool>, sink: Option<Arc<
         refs: AtomicU32::new(1),
         password: password.to_string(),
         stop,
+        abort: None,
         sink,
         state: Mutex::new(ExtractState { total: 0, last_percent: None, result: -1, first_error: None, current_index: 0, target, limit: None, limit_reached: false }),
     })
@@ -1206,6 +1252,130 @@ fn test_candidates(
     super::search(candidates, parallel, stop, &progress, &test_with)
 }
 
+/// 一个线程解压完的结果。
+struct PartResult {
+    hr: HRESULT,
+    first_error: Option<(u32, i32)>,
+    io_error: Option<String>,
+    folder_times: Vec<(PathBuf, u64)>,
+    nested: Vec<PathBuf>,
+}
+
+/// 解压 indices 里的条目，取出结果并释放回调。
+fn extract_part(archive: &NativeArchive, indices: &[u32], cb: *mut ExtractCallback) -> PartResult {
+    let hr = archive.extract_raw(indices, false, cb);
+    unsafe {
+        if hr != S_OK {
+            (*cb).set_abort();
+        }
+        let (mut t, first_error) = {
+            let mut st = (*cb).state.lock().unwrap();
+            let mut t = st.target.take().unwrap();
+            t.finish_current(false);
+            (t, st.first_error)
+        };
+        release(cb as *mut c_void);
+        PartResult {
+            hr,
+            first_error,
+            io_error: t.io_error.take(),
+            folder_times: std::mem::take(&mut t.folder_times),
+            nested: std::mem::take(&mut t.nested),
+        }
+    }
+}
+
+fn apply_folder_times(list: &[(PathBuf, u64)]) {
+    for (dir, t) in list {
+        // FILE_FLAG_BACKUP_SEMANTICS 才能打开文件夹；FILE_WRITE_ATTRIBUTES 足够改时间
+        if let Ok(f) = OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(dir) {
+            set_basic_info(&f, Some(*t), 0);
+        }
+    }
+}
+
+/// 几个线程一起解压时，把各自的进度按大小合成总进度。
+struct PartSink {
+    parent: Arc<dyn Sink>,
+    shared: Arc<PartProgress>,
+    index: usize,
+}
+
+struct PartProgress {
+    percents: Vec<AtomicU32>,
+    weights: Vec<u64>,
+    last: AtomicU32,
+}
+
+impl Sink for PartSink {
+    fn extract_progress(&self, percent: u32) {
+        let p = &self.shared;
+        p.percents[self.index].store(percent, Ordering::Relaxed);
+        let done: u128 = p.percents.iter().zip(&p.weights).map(|(a, w)| a.load(Ordering::Relaxed) as u128 * *w as u128).sum();
+        let total: u128 = p.weights.iter().map(|w| *w as u128).sum();
+        let percent = (done / total.max(1)) as u32;
+        if percent > p.last.fetch_max(percent, Ordering::Relaxed) {
+            self.parent.extract_progress(percent);
+        }
+    }
+}
+
+/// 数据至少有这么多，多线程才划算。
+const PARALLEL_MIN_BYTES: u64 = 32 << 20;
+/// 平均每个文件至少这么大才多线程：小文件的时间花在新建文件和杀毒扫描上，实测多线程没有更快。
+const PARALLEL_MIN_AVERAGE: u64 = 64 << 10;
+
+/// zip 里每个文件单独压缩，可以分给几个线程同时解。返回每个线程的条目和总大小；不适合时只有一组。
+fn split_work(format: u8, archive: &NativeArchive, items: &[ExtractItem], indices: &[u32], root: &Path, fresh: bool, zip_threads: Option<usize>) -> Vec<(Vec<u32>, u64)> {
+    let size = |i: u32| archive.read_u64(i, KPID_SIZE).unwrap_or(0);
+    let single = || vec![(indices.to_vec(), 1)];
+    if format != super::FMT_ZIP || !fresh || zip_threads == Some(1) {
+        return single();
+    }
+    let files: Vec<(u32, u64)> = indices.iter().filter(|&&i| !items[i as usize].is_dir).map(|&i| (i, size(i))).collect();
+    let bytes: u64 = files.iter().map(|f| f.1).sum();
+    if files.len() < 2 || bytes < PARALLEL_MIN_BYTES || bytes / (files.len() as u64) < PARALLEL_MIN_AVERAGE {
+        return single();
+    }
+    let threads = zip_threads.unwrap_or_else(|| {
+        // 只有确定是固态硬盘才多线程，机械硬盘同时读写几处会更慢
+        let ssd = crate::disk::disk_of(root).is_some_and(|d| d.seek_penalty == Some(false));
+        if ssd { super::default_parallelism() } else { 1 }
+    });
+    let dictionary = files.iter().max_by_key(|f| f.1).and_then(|f| archive.dictionary_size(f.0));
+    let threads = threads.min(files.len()).min(super::memory_limited_parallelism(dictionary));
+    if threads < 2 {
+        return single();
+    }
+    // 重名的要按顺序编号，几个线程各写各的会冲突，只能单线程
+    let mut names = std::collections::HashSet::new();
+    let mut dirs = std::collections::HashSet::new();
+    for &i in indices {
+        let item = &items[i as usize];
+        let lower: Vec<String> = item.parts.iter().map(|p| p.to_lowercase()).collect();
+        let depth = if item.is_dir { lower.len() } else { lower.len() - 1 };
+        (1..=depth).for_each(|n| { dirs.insert(lower[..n].join("\\")); });
+        if !item.is_dir && !names.insert(lower.join("\\")) {
+            return single();
+        }
+    }
+    if names.iter().any(|n| dirs.contains(n)) {
+        return single();
+    }
+    // 从大到小，每次给目前最少的一组；每个文件另算一点固定开销
+    let mut groups: Vec<(Vec<u32>, u64)> = vec![(Vec::new(), 1); threads];
+    let mut files = files;
+    files.sort_by_key(|f| std::cmp::Reverse(f.1));
+    for (i, n) in files {
+        let g = groups.iter_mut().min_by_key(|g| g.1).unwrap();
+        g.0.push(i);
+        g.1 += n + (64 << 10);
+    }
+    groups[0].0.extend(indices.iter().filter(|&&i| items[i as usize].is_dir));
+    groups.iter_mut().for_each(|g| g.0.sort_unstable());
+    groups
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn extract(
     create: CreateObjectFn,
@@ -1216,10 +1386,11 @@ pub fn extract(
     code_page: Option<u32>,
     stop: Arc<AtomicBool>,
     sink: Arc<dyn Sink>,
+    zip_threads: Option<usize>,
 ) -> (ArchiveResult, Vec<PathBuf>) {
     let pw = (password != FAKE_PASSWORD).then_some(password);
-    let archive = match open_any(create, source, Some(pw.unwrap_or("")), code_page, &stop) {
-        Ok((a, _)) => a,
+    let (archive, format) = match open_any(create, source, Some(pw.unwrap_or("")), code_page, &stop) {
+        Ok(a) => a,
         _ if stop.load(Ordering::Relaxed) => return (ArchiveResult::fail(ResultKind::UserStopped), Vec::new()),
         Err(OpenError::AskedPassword(_)) => return (ArchiveResult::fail(ResultKind::WrongPassword), Vec::new()),
         Err(OpenError::Failed) => return (missing_volume_or_bad(source), Vec::new()),
@@ -1231,32 +1402,9 @@ pub fn extract(
     let root = crate::fileops::full_path(out_dir);
     let rules = super::compile_rules(exclude_rules);
     let count = archive.count();
-    let default_name = source.default_item_name();
-    let mut items = Vec::with_capacity(count as usize);
-    let mut indices = Vec::new();
-    for i in 0..count {
-        let path = archive.read_string(i, KPID_PATH).unwrap_or_default();
-        let mut parts = super::safe_parts(&path);
-        if parts.is_empty() {
-            parts.push(if count == 1 { default_name.clone() } else { format!("未命名{}", i + 1) });
-        }
-        let item = ExtractItem {
-            path: parts.join("\\"),
-            is_dir: archive.read_bool(i, KPID_IS_DIR),
-            // tar 这类只有 Unix 权限的，换成带 Unix 扩展标记的属性
-            attrib: archive
-                .read_u64(i, KPID_ATTRIB)
-                .map(|a| a as u32)
-                .or_else(|| archive.read_u64(i, KPID_POSIX_ATTRIB).map(|m| ((m as u32 & 0xFFFF) << 16) | 0x8000)),
-            mtime: archive.read_filetime(i, KPID_MTIME),
-            encrypted: archive.read_bool(i, KPID_ENCRYPTED),
-            parts,
-        };
-        if !super::excluded(&rules, &item.parts) {
-            indices.push(i);
-        }
-        items.push(item);
-    }
+    let default_name = if count == 1 { source.default_item_name() } else { String::new() };
+    let items: Vec<ExtractItem> = (0..count).map(|i| read_item(archive.obj, i, default_name.clone())).collect();
+    let indices: Vec<u32> = (0..count).filter(|&i| !super::excluded(&rules, &items[i as usize].parts)).collect();
     if indices.is_empty() {
         return (ArchiveResult::success(Some(password.to_string())), Vec::new());
     }
@@ -1266,42 +1414,87 @@ pub fn extract(
         let detail = format!("需要 {}，剩余 {}", crate::disk::size_text(need), crate::disk::size_text(free));
         return (ArchiveResult::fail_with(ResultKind::NotEnoughSpace, detail), Vec::new());
     }
-    let mut dirs = std::collections::HashSet::new();
-    dirs.insert(FolderTarget::key(&root));
-    let target = FolderTarget {
-        root,
-        items,
-        fresh,
-        dirs,
-        files: Default::default(),
-        folder_times: Vec::new(),
-        nested: Vec::new(),
-        current: None,
-        io_error: None,
+
+    let groups = split_work(format, &archive, &items, &indices, &root, fresh, zip_threads);
+    let items = Arc::new(items);
+    let new_target = || FolderTarget::new(root.clone(), items.clone(), fresh);
+    let parts: Vec<PartResult> = if groups.len() == 1 {
+        let cb = new_extract_callback(password, stop.clone(), Some(sink), Some(new_target()));
+        vec![extract_part(&archive, &groups[0].0, cb)]
+    } else {
+        let abort = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(PartProgress {
+            percents: groups.iter().map(|_| AtomicU32::new(0)).collect(),
+            weights: groups.iter().map(|g| g.1).collect(),
+            last: AtomicU32::new(0),
+        });
+        // 同一个打开的压缩包不能多线程同时用：第一个线程用已经打开的，其余各自再打开一次
+        let mut opened = Some(archive);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = groups
+                .iter()
+                .enumerate()
+                .map(|(index, (list, _))| {
+                    let (first, abort, stop) = (opened.take(), abort.clone(), stop.clone());
+                    let sink: Arc<dyn Sink> = Arc::new(PartSink { parent: sink.clone(), shared: shared.clone(), index });
+                    let target = SendTarget(new_target());
+                    scope.spawn(move || {
+                        let target = target.into_inner();
+                        let archive = match first {
+                            Some(a) => Ok(a),
+                            None => NativeArchive::open(create, format, source, Some(pw.unwrap_or("")), code_page, &stop),
+                        };
+                        let Ok(archive) = archive else {
+                            abort.store(true, Ordering::Relaxed);
+                            return PartResult {
+                                hr: E_FAIL,
+                                first_error: None,
+                                io_error: Some("压缩包无法再次打开".into()),
+                                folder_times: Vec::new(),
+                                nested: Vec::new(),
+                            };
+                        };
+                        let cb = new_extract_callback(password, stop, Some(sink), Some(target));
+                        unsafe { (*cb).abort = Some(abort) };
+                        extract_part(&archive, list, cb)
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().expect("解压线程意外退出")).collect()
+        })
     };
-    let cb = new_extract_callback(password, stop.clone(), Some(sink), Some(target));
-    let hr = archive.extract_raw(&indices, false, cb);
-    let (target, first_error) = unsafe {
-        let mut st = (*cb).state.lock().unwrap();
-        let mut t = st.target.take().unwrap();
-        t.finish_current(false);
-        (t, st.first_error)
-    };
-    unsafe { release(cb as *mut c_void) };
-    drop(archive);
-    target.apply_folder_times();
-    let nested = target.nested.clone();
-    let result = if stop.load(Ordering::Relaxed) || (hr == E_ABORT && target.io_error.is_none()) {
+    parts.iter().for_each(|p| apply_folder_times(&p.folder_times));
+    let mut nested: Vec<PathBuf> = parts.iter().flat_map(|p| p.nested.clone()).collect();
+    if parts.len() > 1 {
+        nested.sort_by(|a, b| naming::natural_path_cmp(a, b));
+    }
+    (combine(&parts, &items, password, &stop), nested)
+}
+
+/// 各部分的结果合成一个：出错的优先于被连带中断的。
+fn combine(parts: &[PartResult], items: &[ExtractItem], password: &str, stop: &AtomicBool) -> ArchiveResult {
+    if stop.load(Ordering::Relaxed) {
         ArchiveResult::fail(ResultKind::UserStopped)
-    } else if let Some(io) = target.io_error.clone() {
+    } else if let Some(io) = parts.iter().find_map(|p| p.io_error.clone()) {
         ArchiveResult::fail_with(ResultKind::UnknownError, io)
-    } else if let Some((index, code)) = first_error {
-        let item = &target.items[index as usize];
+    } else if let Some((index, code)) = parts.iter().find_map(|p| p.first_error) {
+        let item = &items[index as usize];
         super::map_error(code, item.encrypted, &item.path)
-    } else if hr != S_OK {
-        ArchiveResult::fail_with(ResultKind::UnknownError, format!("7z.dll 返回 0x{:08X}", hr as u32))
+    } else if parts.iter().any(|p| p.hr == E_ABORT) {
+        ArchiveResult::fail(ResultKind::UserStopped)
+    } else if let Some(p) = parts.iter().find(|p| p.hr != S_OK) {
+        ArchiveResult::fail_with(ResultKind::UnknownError, format!("7z.dll 返回 0x{:08X}", p.hr as u32))
     } else {
         ArchiveResult::success(Some(password.to_string()))
-    };
-    (result, nested)
+    }
+}
+
+/// 还没开始用的 FolderTarget 里没有别的线程的指针，可以交给另一个线程。
+struct SendTarget(FolderTarget);
+unsafe impl Send for SendTarget {}
+
+impl SendTarget {
+    fn into_inner(self) -> FolderTarget {
+        self.0
+    }
 }
