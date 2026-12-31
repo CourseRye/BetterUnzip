@@ -844,6 +844,71 @@ fn watcher_folders_moved_in_and_existing() {
     assert_eq!(e.history.recent().len(), 3, "不应重复处理");
 }
 
+/// 分卷一卷一卷到：没齐时不处理，齐了只处理一次。写完到开始处理约 1 秒。
+#[test]
+fn watcher_waits_for_volumes() {
+    let c = Ctx::new("watch-volumes");
+    let big = c.write("src/big.bin", &random_bytes(300_000, 1));
+    fs::create_dir_all(c.out("made")).unwrap();
+    make(&c.out("made/v.7z"), &[&big], None, &["-mx0", "-v100k"]);
+    // 不是 7z 开头记着总长度的情况：zip 靠末尾的目录判断
+    make(&c.out("made/w.zip"), &[&big], None, &["-tzip", "-mx0", "-v100k"]);
+    let watch = c.out("watch");
+    fs::create_dir_all(&watch).unwrap();
+    let e = env(&c, |_| {});
+    // 与程序实际使用的间隔相同
+    let _w = FolderWatcher::start(&[watch.clone()], e.engine.clone(), Duration::from_millis(300), 3, |m| panic!("{m}")).unwrap();
+    for prefix in ["v.7z.", "w.zip."] {
+        let vols = volumes_of(&c.out("made"), prefix);
+        assert!(vols.len() >= 3);
+        let copy = |p: &PathBuf| fs::copy(p, watch.join(p.file_name().unwrap())).unwrap();
+        // 最后一卷先到，中间的最后到
+        copy(vols.last().unwrap());
+        vols.iter().take(vols.len() - 2).for_each(|p| { copy(p); });
+        std::thread::sleep(Duration::from_millis(3000));
+        assert!(!e.engine.is_busy() && e.rx.try_recv().is_err(), "{prefix} 没齐时不应处理");
+        copy(&vols[vols.len() - 2]);
+        let t = Instant::now();
+        let (s, items) = wait(&e, |ev, _| {
+            if matches!(ev, Event::ItemStarted { .. }) {
+                println!("PERF {prefix} 最后写完到开始处理 {} ms", t.elapsed().as_millis());
+            }
+        });
+        assert_eq!((s.success, items.len()), (1, 1), "{prefix} {:?}", items.iter().map(|i| &i.result).collect::<Vec<_>>());
+        assert_eq!(items[0].members.len(), vols.len());
+    }
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(e.history.recent().len(), 2, "不应重复处理");
+}
+
+/// 失败后加了新密码再试：只试新密码；要求重新解压时从头试。
+#[test]
+fn retry_tries_only_new_passwords() {
+    let c = Ctx::new("retry");
+    let x = c.write("src/x.txt", b"x");
+    let file = make(&c.out("r.zip"), &[&x], Some("right"), &["-tzip", "-mem=AES256"]);
+    let e = env(&c, |_| {});
+    e.passwords.add(&wrong("w", 50));
+    let totals = |file: &PathBuf| {
+        let mut max = 0;
+        e.engine.enqueue(vec![file.clone()], TaskSource::User, ArchiveMode::Extract);
+        let (_, items) = wait(&e, |ev, _| {
+            if let Event::PasswordProgress { total, .. } = ev {
+                max = max.max(*total);
+            }
+        });
+        (max, items[0].result.kind)
+    };
+    assert_eq!(totals(&file), (50, ResultKind::WrongPassword));
+    e.passwords.add(&["w-new".into()]);
+    assert_eq!(totals(&file), (1, ResultKind::WrongPassword), "只试新加的");
+    assert_eq!(totals(&file), (0, ResultKind::WrongPassword), "没有新密码时直接失败");
+    e.engine.forget_tried(&file);
+    assert_eq!(totals(&file), (51, ResultKind::WrongPassword), "从头试");
+    e.passwords.add(&["right".into()]);
+    assert_eq!(totals(&file), (1, ResultKind::Success));
+}
+
 #[test]
 fn single_instance_forwards() {
     let name = format!("BetterUnzipTest{}", std::process::id());
