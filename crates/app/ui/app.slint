@@ -401,17 +401,34 @@ component SettingsPage inherits Rectangle {
 
             Text { text: "解压"; font-weight: 600; height: 32px; vertical-alignment: center; }
             Card {
-                height: 64px;
-                HorizontalLayout {
+                VerticalLayout {
+                    HorizontalLayout {
         cross-axis-alignment: center;
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    Text { text: "整理方式"; vertical-alignment: center; horizontal-stretch: 1; }
-                    ComboBox {
-                        min-width: 160px;
-                        model: ["保留文件夹结构", "全部放在一层"];
-                        current-index: root.layout-index;
-                        selected => { root.layout-changed(self.current-index); }
+                        height: 64px;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        Text { text: "整理方式"; vertical-alignment: center; horizontal-stretch: 1; }
+                        ComboBox {
+                            min-width: 160px;
+                            model: ["保留文件夹结构", "全部放在一层"];
+                            current-index: root.layout-index;
+                            selected => { root.layout-changed(self.current-index); }
+                        }
+                    }
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-bottom: 16px;
+                        spacing: 4px;
+                        Secondary { text: "例如 资料.zip 里是 外层/图片/1.jpg 和 外层/说明.pdf，解压后："; wrap: word-wrap; }
+                        for row in [
+                            { name: "保留文件夹结构", result: "资料/图片/1.jpg、资料/说明.pdf" },
+                            { name: "全部放在一层", result: "资料/1.jpg、资料/说明.pdf" },
+                        ]: HorizontalLayout {
+                            spacing: 12px;
+                            Secondary { text: row.name; width: 88px; }
+                            Secondary { text: row.result; horizontal-stretch: 1; }
+                        }
                     }
                 }
             }

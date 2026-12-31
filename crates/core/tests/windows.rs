@@ -622,6 +622,38 @@ fn recursive_and_tar_gz() {
     assert_eq!(s.success, 2, "{:?}", items.iter().map(|i| (&i.file_path, &i.result)).collect::<Vec<_>>());
     let found = bu_core::fileops::walk_files(&c.out("tgz")).iter().any(|p| p.file_name().unwrap() == "内容.txt" && !p.starts_with(c.out("tgz/src")));
     assert!(found, "tar.gz 里的文件应解出来");
+    assert!(c.out("tgz/包/内容.txt").is_file(), "不应变成 包/包/内容.txt");
+}
+
+/// 压缩包套压缩包：里层解压后不留下只套了一层又一层的空壳文件夹。
+#[test]
+fn nested_archives_leave_no_shells() {
+    let c = Ctx::new("shells");
+    let a = c.write("s/a.pdf", b"a");
+    let b = c.write("s/b.pdf", b"b");
+    let x2 = make(&c.out("s/X2.7z"), &[&a, &b], None, &[]);
+    fs::create_dir_all(c.out("s/壳/再一层")).unwrap();
+    fs::rename(&x2, c.out("s/壳/再一层/X2.7z")).unwrap();
+    let x1 = make(&c.out("s/X1.zip"), &[&c.out("s/壳")], None, &["-tzip"]);
+    let x = make(&c.out("X.zip"), &[&x1], None, &["-tzip"]);
+    // 里面有两个压缩包：各自放进同名文件夹
+    let two = make(&c.out("两个.zip"), &[&x1, &a], None, &["-tzip"]);
+    for layout in [LayoutMode::Tidy, LayoutMode::Flatten] {
+        let dir = c.out(&format!("{layout:?}"));
+        fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = [&x, &two].iter().map(|f| {
+            let to = dir.join(f.file_name().unwrap());
+            fs::copy(f, &to).unwrap();
+            to
+        }).collect();
+        let e = env(&c, |s| s.layout = layout);
+        let (_, items) = run(&e, &files, ArchiveMode::Extract);
+        assert!(items.iter().all(|i| i.result.is_success()), "{:?}", items.iter().map(|i| (&i.file_path, &i.result)).collect::<Vec<_>>());
+        let mut left: Vec<String> = bu_core::fileops::walk_files(&dir).iter().map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        left.sort();
+        assert_eq!(left, ["X/a.pdf", "X/b.pdf", "两个/X1/a.pdf", "两个/X1/b.pdf", "两个/a.pdf"], "{layout:?}");
+        assert!(items.iter().all(|i| i.extract_path.as_ref().unwrap().is_dir()), "记录的解压位置都应存在");
+    }
 }
 
 /// 性能基线：一个装着大量小文件、里面还套着一个压缩包的 zip。
