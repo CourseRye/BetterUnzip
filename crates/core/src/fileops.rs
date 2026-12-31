@@ -157,6 +157,12 @@ pub fn walk_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// 文件的总大小；文件夹算里面全部文件。
+pub fn total_size(paths: &[PathBuf]) -> u64 {
+    let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+    paths.iter().map(|p| if p.is_dir() { walk_files(p).iter().map(|f| size(f)).sum() } else { size(p) }).sum()
+}
+
 /// 文件夹的直接子项（文件和文件夹）。
 pub fn children(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(fs::read_dir(dir)?.flatten().map(|e| e.path()).collect())

@@ -881,6 +881,71 @@ fn watcher_waits_for_volumes() {
     assert_eq!(e.history.recent().len(), 2, "不应重复处理");
 }
 
+/// 处理大压缩包时，硬盘允许就同时处理小的；同一批里小的排在前面。
+#[test]
+fn small_archives_do_not_wait_for_large() {
+    let c = Ctx::new("lanes");
+    println!("PERF 测试机的硬盘：{:?}", bu_core::disk::disk_of(&c.work));
+    assert!(bu_core::disk::disk_of(&c.work).is_some());
+    assert!(bu_core::disk::free_space(&c.work).unwrap() > 0);
+    let data: Vec<u8> = random_bytes(30 << 20, 11).iter().map(|b| b & 0x3F).collect();
+    let big = c.write("src/big.bin", &data);
+    let small = c.write("src/small.txt", b"small");
+    // PPMd 解压慢，有足够的时间看出先后
+    let big = make(&c.out("big.7z"), &[&big], None, &["-m0=PPMd"]);
+    let small = make(&c.out("small.7z"), &[&small], None, &[]);
+    let nested = make(&c.out("nested.zip"), &[&small], None, &["-tzip"]);
+    let names = |items: &[ArchiveItem]| items.iter().map(|i| i.file_path.file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+    let case = |name: &str, together: bool, one_batch: bool| {
+        let dir = c.out(name);
+        fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = [&big, &small, &nested].iter().map(|f| { let to = dir.join(f.file_name().unwrap()); fs::copy(f, &to).unwrap(); to }).collect();
+        let e = env(&c, |_| {});
+        e.engine.set_parallel_rule(10 << 20, move |_, _| together);
+        if one_batch {
+            e.engine.enqueue(files.clone(), TaskSource::User, ArchiveMode::Extract);
+        } else {
+            files.iter().for_each(|f| e.engine.enqueue(vec![f.clone()], TaskSource::Watch, ArchiveMode::Extract));
+        }
+        let (s, items) = wait(&e, |_, _| {});
+        assert!(items.iter().all(|i| i.result.is_success()), "{:?}", items.iter().map(|i| (&i.file_path, &i.result)).collect::<Vec<_>>());
+        assert_eq!(s.success, 4, "全部处理完才算一轮结束");
+        assert!(dir.join("nested/small.txt").is_file() && dir.join("big/big.bin").is_file());
+        assert!(e.rx.recv_timeout(Duration::from_millis(300)).is_err(), "结束后不应再有事件");
+        names(&items)
+    };
+    assert_eq!(case("ssd", true, false).last().unwrap(), "big.7z", "能同时处理时，小的（包括里面套的）先完成");
+    assert_eq!(case("hdd", false, false)[0], "big.7z", "不能同时处理时按顺序来");
+    let order = case("batch", false, true);
+    assert_eq!(order[..2], ["small.7z", "nested.zip"], "同一批里小的排在前面");
+    c.no_temp_left();
+}
+
+/// 空间不够时一开始就失败，不写文件，压缩包保留。
+#[test]
+fn not_enough_space() {
+    let c = Ctx::new("space");
+    let files: Vec<PathBuf> = (0..500).map(|i| c.write(&format!("src/{i}.bin"), b"x")).collect();
+    let zip = make(&c.out("huge.zip"), &[files[0].parent().unwrap()], None, &["-tzip", "-mx0"]);
+    // 把目录里每个文件的解压后大小改成约 4 GB，合计约 2 TB
+    let mut data = fs::read(&zip).unwrap();
+    let mut patched = 0;
+    for i in 0..data.len() - 46 {
+        if data[i..].starts_with(b"PK\x01\x02") && data[i + 24..i + 28] == [1, 0, 0, 0] {
+            data[i + 24..i + 28].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 500);
+    fs::write(&zip, data).unwrap();
+    let e = env(&c, |_| {});
+    let (_, items) = run(&e, &[zip.clone()], ArchiveMode::Extract);
+    assert_eq!(items[0].result.kind, ResultKind::NotEnoughSpace, "{:?}", items[0].result);
+    println!("{} {}", items[0].result.text(), items[0].detail_text());
+    assert!(zip.is_file() && !c.out("huge").exists());
+    c.no_temp_left();
+}
+
 /// 失败后加了新密码再试：只试新密码；要求重新解压时从头试。
 #[test]
 fn retry_tries_only_new_passwords() {
