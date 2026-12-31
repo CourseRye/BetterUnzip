@@ -32,6 +32,7 @@ pub enum ResultKind {
     WrongFiletype,
     UnknownError,
     NotEnoughMemory,
+    NotEnoughSpace,
     UserStopped,
 }
 
@@ -93,6 +94,7 @@ impl ArchiveResult {
             ResultKind::MissingVolume => "缺少分卷".into(),
             ResultKind::WrongFiletype => "不是压缩包，或文件已损坏".into(),
             ResultKind::NotEnoughMemory => "内存或磁盘空间不足".into(),
+            ResultKind::NotEnoughSpace => "磁盘空间不足".into(),
             ResultKind::UserStopped => "已停止".into(),
             ResultKind::UnknownError => "解压失败".into(),
         }

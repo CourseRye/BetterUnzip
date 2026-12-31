@@ -4,7 +4,7 @@ mod bundled;
 mod platform;
 mod tray;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -44,9 +44,6 @@ struct App {
     remaining: RefCell<Vec<PathBuf>>,
     progress: RefCell<(usize, usize)>,
     dropped: RefCell<Vec<PathBuf>>,
-    /// 每次加入新密码时加一，以及正在处理的文件开始时的值：处理途中加了密码，失败后要再试一次。
-    password_version: Cell<u64>,
-    item_password_version: Cell<u64>,
 }
 
 thread_local! {
@@ -181,7 +178,6 @@ impl App {
             }
             Event::ItemStarted { index, total, file } => {
                 *self.progress.borrow_mut() = (index, total);
-                self.item_password_version.set(self.password_version.get());
                 ui.set_current_file(file_name(&file).into());
                 ui.set_stage_text("检查压缩包".into());
                 ui.set_stage_progress(0.0);
@@ -197,11 +193,6 @@ impl App {
                 ui.set_stage_progress(p as f32 / 100.0);
             }
             Event::ItemFinished(item, mode) => {
-                let added = self.password_version.get() != self.item_password_version.get();
-                if added && item.result.kind == ResultKind::WrongPassword && !self.ui.get_stopping() {
-                    self.enqueue(vec![item.file_path.clone()], TaskSource::User);
-                    return;
-                }
                 self.results.insert(0, row_from_item(&item, mode));
                 while self.results.row_count() > RECENT_COUNT {
                     self.results.remove(self.results.row_count() - 1);
@@ -250,7 +241,6 @@ impl App {
         self.sync_temp_passwords();
         if !list.is_empty() {
             self.passwords.add(&list);
-            self.password_version.set(self.password_version.get() + 1);
             self.refresh_password_count();
         }
     }
@@ -280,7 +270,6 @@ impl App {
     /// 密码本里加了 added 个新密码。
     fn on_passwords_added(&self, added: usize) {
         if added > 0 {
-            self.password_version.set(self.password_version.get() + 1);
             self.retry_failed(None);
         }
     }
@@ -711,8 +700,6 @@ fn main() {
         remaining: RefCell::new(Vec::new()),
         progress: RefCell::new((0, 0)),
         dropped: RefCell::new(Vec::new()),
-        password_version: Cell::new(0),
-        item_password_version: Cell::new(0),
     });
     ui.set_temp_passwords(ModelRc::from(app.temp_passwords.clone()));
     ui.set_results(ModelRc::from(app.results.clone()));

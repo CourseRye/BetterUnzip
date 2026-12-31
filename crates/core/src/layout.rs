@@ -60,12 +60,21 @@ pub fn contains_only(dir: &Path, members: &[PathBuf]) -> bool {
 /// 平铺：所有文件放到同一层，子文件夹删除，重名的自动编号。
 /// `track` 是临时文件夹里需要跟踪的文件，返回值的第二项是它们移动后的新路径。
 pub fn place(temp_dir: &Path, target_dir: &Path, title: &str, mode: LayoutMode, track: &[PathBuf]) -> io::Result<(PathBuf, Vec<PathBuf>)> {
-    place_in(temp_dir, &new_dest(target_dir, title), mode, track)
+    place_in(temp_dir, &new_dest(target_dir, title)?, mode, track)
 }
 
-/// 与压缩包同名的文件夹路径（已存在时自动编号），还没有新建。
-pub fn new_dest(target_dir: &Path, title: &str) -> PathBuf {
-    target_dir.join(fileops::unique_name(target_dir, &fileops::sanitize_folder_name(title), true))
+/// 新建与压缩包同名的文件夹，已存在时自动编号。
+pub fn new_dest(target_dir: &Path, title: &str) -> io::Result<PathBuf> {
+    fs::create_dir_all(target_dir)?;
+    let title = fileops::sanitize_folder_name(title);
+    loop {
+        let dest = target_dir.join(fileops::unique_name(target_dir, &title, true));
+        match fs::create_dir(&dest) {
+            // 两个压缩包同时解压时，名字可能刚被另一个用掉，换下一个
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            r => return r.map(|()| dest),
+        }
+    }
 }
 
 /// 同 place，但直接放进 dest，不再新建同名文件夹。

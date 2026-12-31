@@ -1260,6 +1260,12 @@ pub fn extract(
     if indices.is_empty() {
         return (ArchiveResult::success(Some(password.to_string())), Vec::new());
     }
+    // 空间不够就不用开始了，免得解压很久之后才失败
+    let need = indices.iter().filter_map(|&i| archive.read_u64(i, KPID_SIZE)).fold(0u64, u64::saturating_add);
+    if let Some(free) = crate::disk::free_space(&root).filter(|&free| free < need) {
+        let detail = format!("需要 {}，剩余 {}", crate::disk::size_text(need), crate::disk::size_text(free));
+        return (ArchiveResult::fail_with(ResultKind::NotEnoughSpace, detail), Vec::new());
+    }
     let mut dirs = std::collections::HashSet::new();
     dirs.insert(FolderTarget::key(&root));
     let target = FolderTarget {

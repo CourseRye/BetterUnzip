@@ -1,5 +1,6 @@
 //! 任务引擎：维护任务队列，逐个处理压缩文件。
 //! 任务进行中可以继续拖入，新文件排到队尾；递归解压的文件排到队首。
+//! 正在处理很大的压缩包时，排队中的小压缩包由另一个线程先处理（最多同时两个），前提是硬盘适合同时读写。
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -10,15 +11,19 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::Local;
 
 use crate::collector;
+use crate::disk;
 use crate::fileops::{self, path_key};
 use crate::history::{HistoryRecord, HistoryStore};
 use crate::models::{ArchiveItem, ArchiveMode, ArchiveResult, ResultKind, ResultState, FAKE_PASSWORD};
 use crate::passwords::PasswordStore;
-use crate::processor;
-use crate::settings::SettingsStore;
+use crate::processor::{self, Processed};
+use crate::settings::{AppSettings, SettingsStore};
 use crate::sevenzip::{SevenZip, Sink};
 
 const MAX_RECURSIVE_DEPTH: usize = 10;
+
+/// 至少这么大的算大压缩包：同一批里排在最后；处理它的时候，更小的可以同时处理。
+const LARGE_SIZE: u64 = 1 << 30;
 
 /// 移到回收站最多等这么久。系统调用外壳插件时可能卡住，超时就跳过这一步，压缩包保留。
 const RECYCLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -69,10 +74,25 @@ pub enum Event {
 }
 
 struct Batch {
+    id: u64,
     paths: Vec<PathBuf>,
     source: TaskSource,
     depth: usize,
     mode: ArchiveMode,
+}
+
+/// 哪个线程在处理。只有主线程报告进度，小文件线程只报告结果。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Main = 0,
+    Small = 1,
+}
+
+struct Current {
+    path: PathBuf,
+    size: u64,
+    /// 已经解压完，只剩移到回收站等收尾。
+    extracted: bool,
 }
 
 struct State {
@@ -84,8 +104,11 @@ struct State {
     run_start: Instant,
     /// 第几轮任务。强制结束卡住的一轮时加一，旧线程之后的进度和统计都不再生效。
     generation: u64,
-    /// 正在处理的文件，以及它是否已经解压完（只剩移到回收站等收尾）。
-    current: Option<(PathBuf, bool)>,
+    /// 两个线程各自正在处理的文件。
+    current: [Option<Current>; 2],
+    /// 小文件线程在运行。
+    small_running: bool,
+    next_batch: u64,
 }
 
 /// 一个文件试过、确定不对的密码。文件变了（大小、修改时间、分卷数不同）就不再算数。
@@ -113,21 +136,30 @@ struct Inner {
     tried: Mutex<HashMap<String, Tried>>,
     last_password_progress: AtomicU64,
     epoch: Instant,
+    large_size: AtomicU64,
+    /// 两个位置能不能同时处理。
+    together: Mutex<Arc<dyn Fn(&Path, &Path) -> bool + Send + Sync>>,
 }
 
 /// 一轮任务的进度回调：这一轮被强制结束后不再向界面报告。
 struct RunSink {
     engine: Engine,
     generation: u64,
+    lane: Lane,
 }
 
 impl Sink for RunSink {
     fn step(&self, text: &str) {
-        self.engine.emit(self.generation, Event::Step(text.to_string()));
+        if self.lane == Lane::Main {
+            self.engine.emit(self.generation, Event::Step(text.to_string()));
+        }
     }
 
     /// 试密码很快时每秒会有上千次进度，全部送到界面会拖慢界面线程；最多每 50 毫秒报告一次，最后一个总会报告。
     fn password_progress(&self, done: usize, total: usize) {
+        if self.lane != Lane::Main {
+            return;
+        }
         let inner = &self.engine.inner;
         let now = inner.epoch.elapsed().as_millis() as u64;
         if done < total && now.saturating_sub(inner.last_password_progress.load(Ordering::Relaxed)) < 50 {
@@ -138,7 +170,9 @@ impl Sink for RunSink {
     }
 
     fn extract_progress(&self, percent: u32) {
-        self.engine.emit(self.generation, Event::ExtractProgress(percent));
+        if self.lane == Lane::Main {
+            self.engine.emit(self.generation, Event::ExtractProgress(percent));
+        }
     }
 
     /// 移动文件之前就记下，监视文件夹不会把正在放进去的文件当成新文件。
@@ -177,7 +211,9 @@ impl Engine {
                     summary: RunSummary::default(),
                     run_start: Instant::now(),
                     generation: 0,
-                    current: None,
+                    current: [None, None],
+                    small_running: false,
+                    next_batch: 0,
                 }),
                 touched: Mutex::new(Vec::new()),
                 session_passwords: Mutex::new(Vec::new()),
@@ -185,8 +221,16 @@ impl Engine {
                 tried: Mutex::new(HashMap::new()),
                 last_password_progress: AtomicU64::new(0),
                 epoch: Instant::now(),
+                large_size: AtomicU64::new(LARGE_SIZE),
+                together: Mutex::new(Arc::new(|a, b| disk::can_run_together(&disk::disk_of(a), &disk::disk_of(b)))),
             }),
         }
+    }
+
+    /// 测试用：改变大压缩包的门槛，以及哪些位置可以同时处理。
+    pub fn set_parallel_rule(&self, large_size: u64, together: impl Fn(&Path, &Path) -> bool + Send + Sync + 'static) {
+        self.inner.large_size.store(large_size, Ordering::Relaxed);
+        *self.inner.together.lock().unwrap() = Arc::new(together);
     }
 
     /// 首页输入的密码，优先级仅次于本次运行中成功过的密码。
@@ -214,8 +258,10 @@ impl Engine {
         }
         let queued = {
             let mut st = self.inner.state.lock().unwrap();
-            st.queue.push_back(Batch { paths, source, depth: 0, mode });
+            let id = Self::new_batch_id(&mut st);
+            st.queue.push_back(Batch { id, paths, source, depth: 0, mode });
             self.ensure_worker(&mut st);
+            self.ensure_small_worker(&mut st);
             st.queue.len()
         };
         (self.inner.events)(Event::QueueChanged(queued));
@@ -260,11 +306,10 @@ impl Engine {
             }
             st.generation += 1;
             // 还没解压完的文件记进“剩下的”，可以继续；已经解压完、只剩收尾的不再重复解压
-            if let Some((path, extracted)) = st.current.take() {
-                if !extracted {
-                    st.summary.remaining.push(path);
-                }
+            for c in std::mem::take(&mut st.current).into_iter().flatten().filter(|c| !c.extracted) {
+                st.summary.remaining.push(c.path);
             }
+            st.small_running = false;
             st.summary.stopped = true;
             st.summary.elapsed = st.run_start.elapsed();
             st.running = false;
@@ -322,7 +367,8 @@ impl Engine {
         st.summary = RunSummary::default();
         st.run_start = Instant::now();
         st.generation += 1;
-        st.current = None;
+        st.current = [None, None];
+        st.small_running = false;
         let generation = st.generation;
         let me = self.clone();
         std::thread::Builder::new().name("engine".into()).spawn(move || me.run_loop(generation)).expect("无法创建后台线程");
@@ -342,22 +388,31 @@ impl Engine {
                 }
                 match st.queue.pop_front() {
                     Some(b) => (b, st.queue.len()),
+                    // 小文件线程可能还会解出要继续解压的压缩包
+                    None if st.small_running => {
+                        drop(st);
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
                     None => break,
                 }
             };
             self.emit(generation, Event::QueueChanged(queued));
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.process_batch(batch, generation)));
-            if let Err(e) = r {
-                let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
-                self.emit(generation, Event::Error(format!("处理出错：{msg}")));
-            }
+            self.process_batch_safely(batch, generation, Lane::Main);
+        }
+        // 停止时小文件线程也在收尾，等它结束再报告
+        while {
+            let st = self.inner.state.lock().unwrap();
+            st.generation == generation && st.small_running
+        } {
+            std::thread::sleep(Duration::from_millis(20));
         }
         let finished = {
             let mut st = self.inner.state.lock().unwrap();
             if st.generation != generation {
                 return;
             }
-            st.current = None;
+            st.current = [None, None];
             st.summary.stopped = st.stop_now.load(Ordering::SeqCst) || st.stop_after_current;
             st.summary.elapsed = st.run_start.elapsed();
             st.running = false;
@@ -368,6 +423,80 @@ impl Engine {
         let mut st = self.inner.state.lock().unwrap();
         if !st.queue.is_empty() {
             self.ensure_worker(&mut st);
+        }
+    }
+
+    fn new_batch_id(st: &mut State) -> u64 {
+        st.next_batch += 1;
+        st.next_batch
+    }
+
+    fn process_batch_safely(&self, batch: Batch, generation: u64, lane: Lane) {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.process_batch(batch, generation, lane)));
+        if let Err(e) = r {
+            let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
+            self.emit(generation, Event::Error(format!("处理出错：{msg}")));
+        }
+    }
+
+    /// 主线程正在处理的大压缩包；不是大的、已经解压完或正在停止时为 None。
+    fn large_in_progress(&self, st: &State) -> Option<PathBuf> {
+        if !st.running || st.stop_after_current || st.stop_now.load(Ordering::SeqCst) {
+            return None;
+        }
+        let large = self.inner.large_size.load(Ordering::Relaxed);
+        st.current[Lane::Main as usize].as_ref().filter(|c| !c.extracted && c.size >= large).map(|c| c.path.clone())
+    }
+
+    /// 主线程在处理大压缩包、后面又有排队的，就开小文件线程。
+    fn ensure_small_worker(&self, st: &mut State) {
+        if st.small_running || st.queue.is_empty() || self.large_in_progress(st).is_none() {
+            return;
+        }
+        let generation = st.generation;
+        let me = self.clone();
+        st.small_running = std::thread::Builder::new().name("engine-small".into()).spawn(move || me.run_small(generation)).is_ok();
+    }
+
+    /// 小文件线程：从队列里挑总大小不到大压缩包门槛的批次处理。没有合适的，或主线程的大压缩包处理完了，就退出。
+    fn run_small(&self, generation: u64) {
+        let together = self.inner.together.lock().unwrap().clone();
+        let large_size = self.inner.large_size.load(Ordering::Relaxed);
+        let mut unfit: HashSet<u64> = HashSet::new();
+        loop {
+            let (big, id, paths) = {
+                let mut st = self.inner.state.lock().unwrap();
+                if st.generation != generation {
+                    return;
+                }
+                let next = st.queue.iter().find(|b| !unfit.contains(&b.id)).map(|b| (b.id, b.paths.clone()));
+                match (self.large_in_progress(&st), next) {
+                    (Some(big), Some((id, paths))) => (big, id, paths),
+                    _ => {
+                        st.small_running = false;
+                        return;
+                    }
+                }
+            };
+            // 算大小、查硬盘都可能要一会儿，不占锁
+            let size = fileops::total_size(&paths);
+            if size >= large_size || !paths.iter().all(|p| together(&big, p)) {
+                unfit.insert(id);
+                continue;
+            }
+            let taken = {
+                let mut st = self.inner.state.lock().unwrap();
+                if st.generation != generation {
+                    return;
+                }
+                let i = st.queue.iter().position(|b| b.id == id);
+                i.and_then(|i| st.queue.remove(i)).map(|b| (b, st.queue.len()))
+            };
+            // 可能刚被主线程取走
+            if let Some((batch, queued)) = taken {
+                self.emit(generation, Event::QueueChanged(queued));
+                self.process_batch_safely(batch, generation, Lane::Small);
+            }
         }
     }
 
@@ -391,15 +520,16 @@ impl Engine {
         }
     }
 
-    /// 记下正在处理的文件；extracted 表示已经解压完，只剩收尾。
-    fn set_current(&self, generation: u64, current: Option<(PathBuf, bool)>) {
+    /// 记下正在处理的文件。
+    fn set_current(&self, generation: u64, lane: Lane, current: Option<Current>) {
         let mut st = self.inner.state.lock().unwrap();
         if st.generation == generation {
-            st.current = current;
+            st.current[lane as usize] = current;
+            self.ensure_small_worker(&mut st);
         }
     }
 
-    fn process_batch(&self, batch: Batch, generation: u64) {
+    fn process_batch(&self, batch: Batch, generation: u64, lane: Lane) {
         let mut s = self.inner.settings.snapshot();
         let mode = batch.mode;
         let Some(sz) = self.seven_zip() else {
@@ -407,7 +537,7 @@ impl Engine {
             return;
         };
         let stop = self.inner.state.lock().unwrap().stop_now.clone();
-        let sink: Arc<dyn Sink> = Arc::new(RunSink { engine: self.clone(), generation });
+        let sink: Arc<dyn Sink> = Arc::new(RunSink { engine: self.clone(), generation, lane });
         sink.step("准备");
         let files = collector::expand_paths(&batch.paths);
         let archives: Vec<PathBuf> = files.into_iter().filter(|f| collector::is_archive(f)).collect();
@@ -435,6 +565,10 @@ impl Engine {
             s.extract_nested = false;
         }
 
+        // 大的排到最后，小的先完成；大小相近的保持原来的顺序
+        let large_size = self.inner.large_size.load(Ordering::Relaxed);
+        items.sort_by_key(|item| fileops::total_size(&item.members) >= large_size);
+
         let mut for_recursion = Vec::new();
         let total = items.len();
         for (i, mut item) in items.into_iter().enumerate() {
@@ -443,29 +577,17 @@ impl Engine {
                 self.keep_remaining(generation, std::iter::once(item.file_path.clone()));
                 continue;
             }
-            self.set_current(generation, Some((item.file_path.clone(), false)));
-            self.emit(generation, Event::ItemStarted { index: i + 1, total, file: item.file_path.clone() });
-            item.from_archive = batch.source == TaskSource::Recursive;
-            let mut candidates = self.build_candidates();
-            // 重试时只试还没试过的密码：密码不对是确定的结果，同一个文件不用再试一遍
-            let (key, stamp) = (path_key(&item.file_path), stamp_of(&item));
-            if let Some(t) = self.inner.tried.lock().unwrap().get(&key).filter(|t| t.stamp == stamp) {
-                candidates.retain(|c| !t.passwords.contains(c));
+            let size = fileops::total_size(&item.members);
+            let current = |extracted| Some(Current { path: item.file_path.clone(), size, extracted });
+            self.set_current(generation, lane, current(false));
+            if lane == Lane::Main {
+                self.emit(generation, Event::ItemStarted { index: i + 1, total, file: item.file_path.clone() });
             }
-            let p = processor::process(&sz, &item, &candidates, &s, mode, &stop, &sink);
-            {
-                let mut tried = self.inner.tried.lock().unwrap();
-                if p.result.kind == ResultKind::WrongPassword {
-                    let t = tried.entry(key).or_insert_with(|| Tried { stamp, passwords: HashSet::new() });
-                    if t.stamp != stamp {
-                        *t = Tried { stamp, passwords: HashSet::new() };
-                    }
-                    t.passwords.extend(candidates);
-                } else {
-                    tried.remove(&key);
-                }
-            }
-            self.set_current(generation, Some((item.file_path.clone(), true)));
+            let from_archive = batch.source == TaskSource::Recursive;
+            let current_done = current(true);
+            item.from_archive = from_archive;
+            let p = self.find_and_extract(&sz, &item, &s, mode, &stop, &sink, generation);
+            self.set_current(generation, lane, current_done);
             item.result = p.result;
             item.extract_path = p.main.clone();
             if let Some(m) = &p.main {
@@ -480,7 +602,7 @@ impl Engine {
                 self.keep_remaining(generation, std::iter::once(item.file_path.clone()));
             }
             Self::post_process(&mut item, mode, &stop, sink.as_ref());
-            self.finish(item, mode, generation);
+            self.finish(item, mode, generation, lane);
         }
 
         if mode != ArchiveMode::Extract || !s.extract_nested || for_recursion.is_empty() || batch.depth >= MAX_RECURSIVE_DEPTH {
@@ -493,12 +615,48 @@ impl Engine {
         if st.stop_now.load(Ordering::SeqCst) || st.stop_after_current {
             st.summary.remaining.extend(for_recursion);
         } else {
+            let id = Self::new_batch_id(&mut st);
             st.queue.push_front(Batch {
+                id,
                 paths: for_recursion,
                 source: TaskSource::Recursive,
                 depth: batch.depth + 1,
                 mode: ArchiveMode::Extract,
             });
+        }
+    }
+
+    /// 处理一个文件，记住试过的密码。处理途中用户加了新密码，失败后马上用新的再试。
+    #[allow(clippy::too_many_arguments)]
+    fn find_and_extract(&self, sz: &SevenZip, item: &ArchiveItem, s: &AppSettings, mode: ArchiveMode, stop: &Arc<AtomicBool>, sink: &Arc<dyn Sink>, generation: u64) -> Processed {
+        let (key, stamp) = (path_key(&item.file_path), stamp_of(item));
+        // 只试还没试过的密码：密码不对是确定的结果，同一个文件不用再试一遍
+        let untried = || {
+            let mut list = self.build_candidates();
+            if let Some(t) = self.inner.tried.lock().unwrap().get(&key).filter(|t| t.stamp == stamp) {
+                list.retain(|c| !t.passwords.contains(c));
+            }
+            list
+        };
+        let mut candidates = untried();
+        loop {
+            let p = processor::process(sz, item, &candidates, s, mode, stop, sink);
+            {
+                let mut tried = self.inner.tried.lock().unwrap();
+                if p.result.kind != ResultKind::WrongPassword {
+                    tried.remove(&key);
+                    return p;
+                }
+                let t = tried.entry(key.clone()).or_insert_with(|| Tried { stamp, passwords: HashSet::new() });
+                if t.stamp != stamp {
+                    *t = Tried { stamp, passwords: HashSet::new() };
+                }
+                t.passwords.extend(candidates);
+            }
+            candidates = untried();
+            if candidates.is_empty() || self.stopping(generation) {
+                return p;
+            }
         }
     }
 
@@ -540,13 +698,13 @@ impl Engine {
         }
     }
 
-    fn finish(&self, mut item: ArchiveItem, mode: ArchiveMode, generation: u64) {
+    fn finish(&self, mut item: ArchiveItem, mode: ArchiveMode, generation: u64, lane: Lane) {
         item.finished_at = Some(Local::now());
         let r = item.result.clone();
         {
             let mut st = self.inner.state.lock().unwrap();
             if st.generation == generation {
-                st.current = None;
+                st.current[lane as usize] = None;
             }
         }
         // 停止时被打断的文件不算失败，它记在“剩下的”里，可以继续；被强制结束的那一轮不再计入统计
