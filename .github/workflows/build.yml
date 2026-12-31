@@ -321,6 +321,17 @@ jobs:
           WaitFile "$w2/existing/新建文本文档.txt" "添加时已有的压缩包"
           if (@((Get-Content "$app/data/settings.json" -Raw | ConvertFrom-Json).WatchFolders).Count -ne 2) { throw "应监视 2 个文件夹" }
           Shot "watch"
+          # 密码不对的压缩包失败后留在列表里；在密码本里导入新密码，应自动重试并解压
+          "locked" | Set-Content "$work/locked.txt"
+          & "7-Zip/7z.exe" a -bso0 "-pretry-pw" "$work/locked.7z" "$work/locked.txt"
+          Move-Item "$work/locked.7z" "$w1/locked.7z"
+          $t = [Diagnostics.Stopwatch]::StartNew()
+          while (-not ((Get-Content "$app/data/history.jsonl" -Raw) -match 'locked.7z')) { if ($t.ElapsedMilliseconds -gt 30000) { throw "locked.7z 没有被处理" }; Start-Sleep -Milliseconds 300 }
+          if (Test-Path "$w1/locked/locked.txt") { throw "没有密码不应解压成功" }
+          Nav "密码本"
+          "retry-pw" | Set-Content -Encoding utf8 "$work/import2.txt"
+          UseDialog "导入" "$work\import2.txt"
+          WaitFile "$w1/locked/locked.txt" "加了新密码后自动重试"
           [Mouse]::Post([Mouse]::Tray(), 0x111, 2, 0) | Out-Null
           if (-not $p.WaitForExit(10000)) { Stop-Process -Id $p.Id -Force; throw "重新启动后退出失败" }
           if (-not ((Get-Content "$app/data/settings.json" -Raw) -match '"Pinned":\s*false')) { throw "取消置顶没有保存" }

@@ -19,6 +19,8 @@ pub trait Sink: Send + Sync {
     fn step(&self, _text: &str) {}
     fn password_progress(&self, _done: usize, _total: usize) {}
     fn extract_progress(&self, _percent: u32) {}
+    /// 开始往这个文件夹里放解压结果之前调用。
+    fn output_dir(&self, _dir: &Path) {}
 }
 
 /// 什么都不做的进度回调。

@@ -4,7 +4,7 @@ mod bundled;
 mod platform;
 mod tray;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,9 @@ struct App {
     remaining: RefCell<Vec<PathBuf>>,
     progress: RefCell<(usize, usize)>,
     dropped: RefCell<Vec<PathBuf>>,
+    /// 每次加入新密码时加一，以及正在处理的文件开始时的值：处理途中加了密码，失败后要再试一次。
+    password_version: Cell<u64>,
+    item_password_version: Cell<u64>,
 }
 
 thread_local! {
@@ -52,6 +55,10 @@ thread_local! {
 
 /// 点停止后最多等这么久，还没停下来就强制结束这一轮。
 const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// 监视的文件这么久检查一次，连续几次没有变化、也没被占用就算写完了，合起来约 1 秒。
+const WATCH_INTERVAL: Duration = Duration::from_millis(300);
+const WATCH_STABLE_CHECKS: u32 = 3;
 
 fn with_app(f: impl FnOnce(&Rc<App>)) {
     APP.with(|a| {
@@ -174,6 +181,7 @@ impl App {
             }
             Event::ItemStarted { index, total, file } => {
                 *self.progress.borrow_mut() = (index, total);
+                self.item_password_version.set(self.password_version.get());
                 ui.set_current_file(file_name(&file).into());
                 ui.set_stage_text("检查压缩包".into());
                 ui.set_stage_progress(0.0);
@@ -189,6 +197,11 @@ impl App {
                 ui.set_stage_progress(p as f32 / 100.0);
             }
             Event::ItemFinished(item, mode) => {
+                let added = self.password_version.get() != self.item_password_version.get();
+                if added && item.result.kind == ResultKind::WrongPassword && !self.ui.get_stopping() {
+                    self.enqueue(vec![item.file_path.clone()], TaskSource::User);
+                    return;
+                }
                 self.results.insert(0, row_from_item(&item, mode));
                 while self.results.row_count() > RECENT_COUNT {
                     self.results.remove(self.results.row_count() - 1);
@@ -237,7 +250,38 @@ impl App {
         self.sync_temp_passwords();
         if !list.is_empty() {
             self.passwords.add(&list);
+            self.password_version.set(self.password_version.get() + 1);
             self.refresh_password_count();
+        }
+    }
+
+    /// 加了新密码后，重试列表里所有因为密码失败的文件（同一来源的压缩包往往是同一个密码），first 排在最前。
+    /// 引擎只试还没试过的密码，所以重试很快。
+    fn retry_failed(&self, first: Option<&str>) {
+        let mut retry: Vec<PathBuf> = first.map(PathBuf::from).into_iter().collect();
+        let mut i = 0;
+        while i < self.results.row_count() {
+            let r = self.results.row_data(i).unwrap();
+            if r.needs_password && Path::new(r.file_path.as_str()).is_file() {
+                if first != Some(r.file_path.as_str()) {
+                    retry.push(PathBuf::from(r.file_path.as_str()));
+                }
+                self.results.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if !retry.is_empty() {
+            self.ui.set_summary_message("".into());
+            self.enqueue(retry, TaskSource::User);
+        }
+    }
+
+    /// 密码本里加了 added 个新密码。
+    fn on_passwords_added(&self, added: usize) {
+        if added > 0 {
+            self.password_version.set(self.password_version.get() + 1);
+            self.retry_failed(None);
         }
     }
 
@@ -273,7 +317,7 @@ impl App {
         }
         let folders: Vec<PathBuf> = s.watch_folders.iter().map(PathBuf::from).collect();
         let paths = self.paths.clone();
-        let w = FolderWatcher::start(&folders, self.engine.clone(), Duration::from_secs(2), 2, move |msg| log(&paths, &msg));
+        let w = FolderWatcher::start(&folders, self.engine.clone(), WATCH_INTERVAL, WATCH_STABLE_CHECKS, move |msg| log(&paths, &msg));
         if let Some(w) = &w {
             w.scan(&unfinished);
         }
@@ -355,6 +399,7 @@ impl App {
             }
         }
         let added = self.passwords.count().saturating_sub(before);
+        self.on_passwords_added(added);
         self.reload_passwords();
         let message = if added > 0 { format!("已导入 {added} 个") } else { "没有新密码".to_string() };
         if failed.is_empty() {
@@ -412,7 +457,12 @@ fn wire(app: &Rc<App>) {
         });
     });
     let a = app.clone();
-    ui.on_add_temp_password(move |t| a.add_temp_passwords(&t));
+    ui.on_add_temp_password(move |t| {
+        if !passwords::parse_input(&t).is_empty() {
+            a.add_temp_passwords(&t);
+            a.retry_failed(None);
+        }
+    });
     let a = app.clone();
     ui.on_remove_temp_password(move |t| {
         if let Some(i) = a.temp_passwords.iter().position(|p| p == t) {
@@ -439,26 +489,13 @@ fn wire(app: &Rc<App>) {
     let a = app.clone();
     ui.on_retry_with_password(move |row, text| {
         a.add_temp_passwords(&text);
-        let mut retry: Vec<PathBuf> = vec![PathBuf::from(row.file_path.as_str())];
-        let mut i = 0;
-        while i < a.results.row_count() {
-            let r = a.results.row_data(i).unwrap();
-            if r.needs_password && Path::new(r.file_path.as_str()).is_file() {
-                if r.file_path != row.file_path {
-                    retry.push(PathBuf::from(r.file_path.as_str()));
-                }
-                a.results.remove(i);
-            } else {
-                i += 1;
-            }
-        }
-        a.ui.set_summary_message("".into());
-        a.enqueue(retry, TaskSource::User);
+        a.retry_failed(Some(row.file_path.as_str()));
     });
     let a = app.clone();
     ui.on_reextract(move |row| {
         let p = PathBuf::from(row.file_path.as_str());
         if p.is_file() {
+            a.engine.forget_tried(&p);
             a.enqueue(vec![p], TaskSource::User);
         } else {
             a.ui.set_summary_resume(false);
@@ -552,6 +589,7 @@ fn wire(app: &Rc<App>) {
             return;
         }
         let added = a.passwords.add(&list);
+        a.on_passwords_added(added);
         *a.password_filter.borrow_mut() = String::new();
         a.reload_passwords();
         a.password_info(&if added > 0 { format!("已添加 {added} 个") } else { "已经有了".to_string() }, false, false);
@@ -673,6 +711,8 @@ fn main() {
         remaining: RefCell::new(Vec::new()),
         progress: RefCell::new((0, 0)),
         dropped: RefCell::new(Vec::new()),
+        password_version: Cell::new(0),
+        item_password_version: Cell::new(0),
     });
     ui.set_temp_passwords(ModelRc::from(app.temp_passwords.clone()));
     ui.set_results(ModelRc::from(app.results.clone()));

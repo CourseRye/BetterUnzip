@@ -1,11 +1,11 @@
 //! 任务引擎：维护任务队列，逐个处理压缩文件。
 //! 任务进行中可以继续拖入，新文件排到队尾；递归解压的文件排到队首。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Local;
 
@@ -88,6 +88,17 @@ struct State {
     current: Option<(PathBuf, bool)>,
 }
 
+/// 一个文件试过、确定不对的密码。文件变了（大小、修改时间、分卷数不同）就不再算数。
+struct Tried {
+    stamp: (u64, Option<SystemTime>, usize),
+    passwords: HashSet<String>,
+}
+
+fn stamp_of(item: &ArchiveItem) -> (u64, Option<SystemTime>, usize) {
+    let meta = std::fs::metadata(&item.members[0]).ok();
+    (meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok()), item.members.len())
+}
+
 struct Inner {
     settings: Arc<SettingsStore>,
     passwords: Arc<PasswordStore>,
@@ -99,6 +110,7 @@ struct Inner {
     touched: Mutex<Vec<(String, Instant)>>,
     session_passwords: Mutex<Vec<String>>,
     temp_passwords: Mutex<Vec<String>>,
+    tried: Mutex<HashMap<String, Tried>>,
     last_password_progress: AtomicU64,
     epoch: Instant,
 }
@@ -127,6 +139,11 @@ impl Sink for RunSink {
 
     fn extract_progress(&self, percent: u32) {
         self.engine.emit(self.generation, Event::ExtractProgress(percent));
+    }
+
+    /// 移动文件之前就记下，监视文件夹不会把正在放进去的文件当成新文件。
+    fn output_dir(&self, dir: &Path) {
+        self.engine.touch(dir);
     }
 }
 
@@ -165,6 +182,7 @@ impl Engine {
                 touched: Mutex::new(Vec::new()),
                 session_passwords: Mutex::new(Vec::new()),
                 temp_passwords: Mutex::new(Vec::new()),
+                tried: Mutex::new(HashMap::new()),
                 last_password_progress: AtomicU64::new(0),
                 epoch: Instant::now(),
             }),
@@ -174,6 +192,11 @@ impl Engine {
     /// 首页输入的密码，优先级仅次于本次运行中成功过的密码。
     pub fn set_temp_passwords(&self, list: Vec<String>) {
         *self.inner.temp_passwords.lock().unwrap() = list;
+    }
+
+    /// 忘掉这个文件试过的密码，下次从头试。用户明确要求重新解压时调用。
+    pub fn forget_tried(&self, path: &Path) {
+        self.inner.tried.lock().unwrap().remove(&path_key(path));
     }
 
     pub fn is_busy(&self) -> bool {
@@ -423,8 +446,25 @@ impl Engine {
             self.set_current(generation, Some((item.file_path.clone(), false)));
             self.emit(generation, Event::ItemStarted { index: i + 1, total, file: item.file_path.clone() });
             item.from_archive = batch.source == TaskSource::Recursive;
-            let candidates = self.build_candidates();
+            let mut candidates = self.build_candidates();
+            // 重试时只试还没试过的密码：密码不对是确定的结果，同一个文件不用再试一遍
+            let (key, stamp) = (path_key(&item.file_path), stamp_of(&item));
+            if let Some(t) = self.inner.tried.lock().unwrap().get(&key).filter(|t| t.stamp == stamp) {
+                candidates.retain(|c| !t.passwords.contains(c));
+            }
             let p = processor::process(&sz, &item, &candidates, &s, mode, &stop, &sink);
+            {
+                let mut tried = self.inner.tried.lock().unwrap();
+                if p.result.kind == ResultKind::WrongPassword {
+                    let t = tried.entry(key).or_insert_with(|| Tried { stamp, passwords: HashSet::new() });
+                    if t.stamp != stamp {
+                        *t = Tried { stamp, passwords: HashSet::new() };
+                    }
+                    t.passwords.extend(candidates);
+                } else {
+                    tried.remove(&key);
+                }
+            }
             self.set_current(generation, Some((item.file_path.clone(), true)));
             item.result = p.result;
             item.extract_path = p.main.clone();

@@ -127,12 +127,9 @@ fn extract_and_place(
     // 从别的压缩包里解出来的，所在文件夹又只有它：它解压后会移走，再建同名文件夹就只剩一层空壳，所以直接放进所在文件夹。
     // 没有回收站时压缩包会留在原处，仍然分开放
     let merge = item.from_archive && layout::contains_only(&target_dir, &item.members) && fileops::has_recycle_bin(file);
-    let placed = if merge {
-        layout::place_in(&temp, &target_dir, s.layout, &nested_in_temp)
-    } else {
-        layout::place(&temp, &target_dir, &title, s.layout, &nested_in_temp)
-    };
-    match placed {
+    let dest = if merge { target_dir.clone() } else { layout::new_dest(&target_dir, &title) };
+    sink.output_dir(&dest);
+    match layout::place_in(&temp, &dest, s.layout, &nested_in_temp) {
         Ok((main, nested)) => {
             let _ = fileops::delete_path(&temp);
             Processed { result: ArchiveResult::success(Some(password.to_string())), main: Some(main), nested }

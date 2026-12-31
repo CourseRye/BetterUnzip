@@ -96,6 +96,11 @@ pub fn guess_first_volume(file_name: &str) -> Option<String> {
     Some(format!("{}{}", &caps[1], suffix))
 }
 
+/// 分卷的编号；单独的 .zip 和不是分卷的返回 None。
+pub fn volume_number(file_name: &str) -> Option<u64> {
+    match_volume(file_name)?.0.get(2)?.as_str().parse().ok()
+}
+
 /// 去掉压缩扩展名后的标题，用于同名文件夹。
 /// 分卷去掉分卷后缀；普通文件去掉最后一个扩展名，.tar.gz 这类双扩展名一并去掉。
 pub fn get_title(file_name: &str) -> String {

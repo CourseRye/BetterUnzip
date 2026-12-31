@@ -14,6 +14,7 @@ pub mod processor;
 pub mod settings;
 pub mod sevenzip;
 pub mod single_instance;
+pub mod volumes;
 pub mod watcher;
 pub mod zipcheck;
 pub mod zipenc;
