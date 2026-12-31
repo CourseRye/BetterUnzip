@@ -264,26 +264,10 @@ pub fn dll_version(path: &Path) -> String {
     }
 }
 
-/// 解压时用几个线程。
-#[derive(Clone, Debug)]
-pub struct Tuning {
-    /// 一个 zip 里的文件分给几个线程解压；None 表示自动：固态硬盘按 CPU 核数，其余 1 个。
-    pub zip_threads: Option<usize>,
-    /// 文件多时用几个线程关闭文件；0 表示不用。
-    pub closers: usize,
-    /// tar.gz 这类一步解压，不先写出 tar。
-    pub tar_stream: bool,
-}
-
-impl Default for Tuning {
-    fn default() -> Self {
-        Self { zip_threads: None, closers: 4, tar_stream: true }
-    }
-}
-
 /// 已加载的 7z.dll。
 pub struct SevenZip {
-    pub tuning: Tuning,
+    /// 一个 zip 里的文件分给几个线程解压；None 表示自动：固态硬盘按 CPU 核数，其余 1 个。
+    pub zip_threads: Option<usize>,
     #[cfg(windows)]
     create: com::CreateObjectFn,
 }
@@ -293,7 +277,7 @@ impl SevenZip {
     pub fn load(dll: &Path) -> Option<SevenZip> {
         #[cfg(windows)]
         {
-            com::load(dll).map(|create| SevenZip { tuning: Tuning::default(), create })
+            com::load(dll).map(|create| SevenZip { zip_threads: None, create })
         }
         #[cfg(not(windows))]
         {
@@ -356,40 +340,12 @@ impl SevenZip {
     ) -> (ArchiveResult, Vec<PathBuf>) {
         #[cfg(windows)]
         {
-            com::extract(self.create, &Source::new(files), password, out_dir, exclude_rules, code_page, stop, sink, &self.tuning)
+            com::extract(self.create, &Source::new(files), password, out_dir, exclude_rules, code_page, stop, sink, self.zip_threads)
         }
         #[cfg(not(windows))]
         {
             let _ = (files, password, out_dir, exclude_rules, code_page, stop, sink);
             (ArchiveResult::fail_with(ResultKind::UnknownError, "只支持 Windows"), Vec::new())
-        }
-    }
-}
-
-impl SevenZip {
-    /// tar.gz、tar.xz 这类一步解压到 out_dir，不先把 tar 写到磁盘。
-    /// 不是这类文件，或中途发现不能这样解压时返回 None（out_dir 里可能有解了一半的文件，要先清理）。
-    pub fn extract_tar_stream(
-        &self,
-        file: &Path,
-        out_dir: &Path,
-        exclude_rules: &[String],
-        stop: Arc<AtomicBool>,
-        sink: Arc<dyn Sink>,
-    ) -> Option<(ArchiveResult, Vec<PathBuf>)> {
-        let name = file.file_name()?.to_string_lossy().to_lowercase();
-        let tar = [".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz", ".tbz2", ".tar.zst", ".tzst"].iter().any(|e| name.ends_with(e));
-        if !tar || !self.tuning.tar_stream {
-            return None;
-        }
-        #[cfg(windows)]
-        {
-            com::extract_tar_stream(self.create, &Source::new(&[file.to_path_buf()]), out_dir, exclude_rules, stop, sink, &self.tuning)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (out_dir, exclude_rules, stop, sink);
-            None
         }
     }
 }

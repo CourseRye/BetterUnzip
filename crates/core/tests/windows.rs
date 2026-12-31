@@ -619,7 +619,7 @@ fn recursive_and_tar_gz() {
     let gz = make(&c.out("tgz/包.tar.gz"), &[&tar], None, &["-tgzip"]);
     fs::remove_file(&tar).unwrap();
     let (s, items) = run(&e, &[gz], ArchiveMode::Extract);
-    assert_eq!(s.success, 1, "tar.gz 一步解完：{:?}", items.iter().map(|i| (&i.file_path, &i.result)).collect::<Vec<_>>());
+    assert_eq!(s.success, 2, "{:?}", items.iter().map(|i| (&i.file_path, &i.result)).collect::<Vec<_>>());
     let found = bu_core::fileops::walk_files(&c.out("tgz")).iter().any(|p| p.file_name().unwrap() == "内容.txt" && !p.starts_with(c.out("tgz/src")));
     assert!(found, "tar.gz 里的文件应解出来");
     assert!(c.out("tgz/包/内容.txt").is_file(), "不应变成 包/包/内容.txt");
@@ -881,9 +881,9 @@ fn watcher_waits_for_volumes() {
     assert_eq!(e.history.recent().len(), 2, "不应重复处理");
 }
 
-fn sz_with(zip_threads: usize, closers: usize, tar_stream: bool) -> SevenZip {
+fn sz_with(zip_threads: usize) -> SevenZip {
     let mut z = sz();
-    z.tuning = bu_core::sevenzip::Tuning { zip_threads: Some(zip_threads), closers, tar_stream };
+    z.zip_threads = Some(zip_threads);
     z
 }
 
@@ -894,7 +894,7 @@ fn extract_by(z: &SevenZip, file: &Path, password: &str, out: &Path) -> (bu_core
     (r, nested)
 }
 
-/// 几个线程一起解压 zip、另开线程关闭文件，结果应与单线程完全一样。
+/// 几个线程一起解压 zip，结果应与单线程完全一样。
 #[test]
 fn parallel_zip_matches_single() {
     let c = Ctx::new("parallel");
@@ -903,7 +903,7 @@ fn parallel_zip_matches_single() {
         c.write(&format!("tree/d{}/子{}/f{i}.txt", i % 7, i % 3), format!("内容 {i}").as_bytes());
     }
     for i in 0..5u64 {
-        c.write(&format!("tree/big{i}.bin"), &random_bytes(3_000_000 + i as usize, i + 1).iter().map(|b| b & 0x3F).collect::<Vec<_>>());
+        c.write(&format!("tree/big{i}.bin"), &random_bytes(9_000_000 + i as usize, i + 1).iter().map(|b| b & 0x3F).collect::<Vec<_>>());
     }
     c.write("tree/a.skip", b"skip");
     fs::create_dir_all(c.out("tree/空目录")).unwrap();
@@ -915,8 +915,8 @@ fn parallel_zip_matches_single() {
     let aes = make(&c.out("aes.zip"), &[&c.out("tree")], Some("pw"), &["-tzip", "-mx1", "-mem=AES256"]);
     for (name, file, password) in [("plain", &plain, FAKE_PASSWORD), ("aes", &aes, "pw")] {
         let (one, many) = (c.out(&format!("{name}-1")), c.out(&format!("{name}-4")));
-        let (r1, n1) = extract_by(&sz_with(1, 0, true), file, password, &one);
-        let (r4, n4) = extract_by(&sz_with(4, 4, true), file, password, &many);
+        let (r1, n1) = extract_by(&sz_with(1), file, password, &one);
+        let (r4, n4) = extract_by(&sz_with(4), file, password, &many);
         assert!(r1.is_success() && r4.is_success(), "{name} {r1:?} {r4:?}");
         assert_eq!(listing(&one), listing(&many), "{name} 解出的内容");
         assert_eq!(n1, n4, "{name} 认出的压缩包");
@@ -924,118 +924,43 @@ fn parallel_zip_matches_single() {
         assert!(!many.join("tree/a.skip").exists());
     }
     // 密码不对、数据损坏、中途停止
-    let (r, _) = extract_by(&sz_with(4, 4, true), &aes, "wrong", &c.out("wrong"));
+    let (r, _) = extract_by(&sz_with(4), &aes, "wrong", &c.out("wrong"));
     assert_eq!(r.kind, ResultKind::WrongPassword);
     let mut data = fs::read(&plain).unwrap();
     let middle = data.len() / 2;
     data[middle..middle + 64].iter_mut().for_each(|b| *b ^= 0x55);
     let bad = c.write("bad.zip", &data);
-    let (r, _) = extract_by(&sz_with(4, 4, true), &bad, FAKE_PASSWORD, &c.out("bad"));
+    let (r, _) = extract_by(&sz_with(4), &bad, FAKE_PASSWORD, &c.out("bad"));
     assert_eq!(r.kind, ResultKind::UnknownError, "{r:?}");
     let stop = Arc::new(AtomicBool::new(true));
-    let (r, _) = sz_with(4, 4, true).extract(&[plain], FAKE_PASSWORD, &c.out("stopped"), &[], None, stop, Arc::new(NoSink));
+    let (r, _) = sz_with(4).extract(&[plain], FAKE_PASSWORD, &c.out("stopped"), &[], None, stop, Arc::new(NoSink));
     assert_eq!(r.kind, ResultKind::UserStopped);
 }
 
-/// tar.gz 一步解压，结果应与先解出 tar 再解压完全一样；不能一步解压的退回两步。
+/// 测速：同一个 zip 用不同的线程数解压，交替跑几次取中位数。
 #[test]
-fn tar_stream_matches_two_steps() {
-    let c = Ctx::new("tarstream");
-    let x = c.write("x.txt", b"x");
-    for i in 0..100 {
-        c.write(&format!("tree/d{}/文件{i}.txt", i % 5), format!("内容 {i}").as_bytes());
-    }
-    c.write("tree/big.bin", &random_bytes(5_000_000, 3));
-    c.write("tree/a.skip", b"skip");
-    fs::create_dir_all(c.out("tree/空目录")).unwrap();
-    make(&c.out("tree/inner.zip"), &[&x], None, &["-tzip"]);
-    let tar = make(&c.out("t.tar"), &[&c.out("tree")], None, &["-ttar"]);
-    let stop = || Arc::new(AtomicBool::new(false));
-    let rules = vec!["*.skip".to_string()];
-    let (r, _) = extract_by(&sz(), &tar, FAKE_PASSWORD, &c.out("two"));
-    assert!(r.is_success());
-    for (ext, kind) in [("tar.gz", "-tgzip"), ("tar.xz", "-txz"), ("tar.bz2", "-tbzip2")] {
-        let file = make(&c.out(&format!("t.{ext}")), &[&tar], None, &[kind, "-mx1"]);
-        let out = c.out(&format!("one-{ext}"));
-        let (r, nested) = sz().extract_tar_stream(&file, &out, &rules, stop(), Arc::new(NoSink)).expect("应能一步解压");
-        assert!(r.is_success(), "{ext} {r:?}");
-        assert_eq!(listing(&c.out("two")), listing(&out), "{ext}");
-        assert_eq!(nested, vec![out.join("tree").join("inner.zip")]);
-    }
-    // 里面不是 tar，或文件不完整：退回原来的方式，由它给出结果
-    let fake = make(&c.out("假的.tar.gz"), &[&x], None, &["-tgzip"]);
-    assert!(sz().extract_tar_stream(&fake, &c.out("fake"), &[], stop(), Arc::new(NoSink)).is_none());
-    let data = fs::read(c.out("t.tar.gz")).unwrap();
-    let cut = c.write("in/cut.tar.gz", &data[..data.len() / 2]);
-    assert!(sz().extract_tar_stream(&cut, &c.out("cut"), &[], stop(), Arc::new(NoSink)).is_none());
-    let e = env(&c, |_| {});
-    let (_, items) = run(&e, &[cut.clone()], ArchiveMode::Extract);
-    assert!(!items[0].result.is_success(), "{:?}", items[0].result);
-    assert!(cut.is_file() && !c.out("in/cut").exists(), "不完整的不应留下解了一半的内容");
-    // 完整流程：只算一个压缩包，解到同名文件夹
-    fs::copy(c.out("t.tar.gz"), c.out("in/t.tar.gz")).unwrap();
-    let (s, items) = run(&e, &[c.out("in/t.tar.gz")], ArchiveMode::Extract);
-    assert!(items.iter().all(|i| i.result.is_success()), "{:?}", items.iter().map(|i| &i.result).collect::<Vec<_>>());
-    assert_eq!(s.success, 2, "tar.gz 和里面的 inner.zip");
-    assert!(c.out("in/t/big.bin").is_file() && c.out("in/t/inner/x.txt").is_file());
-    assert!(items[0].source_recycled);
-}
-
-/// 测速：同一台机器上开关各项优化，交替跑几次取中位数。
-#[test]
-fn perf_extract_options() {
-    let c = Ctx::new("perfopt");
-    let median = |mut v: Vec<u128>| { v.sort(); v[v.len() / 2] };
-    let compare = |name: &str, options: &[(&str, usize, usize)], file: &Path| {
-        let mut times = vec![Vec::new(); options.len()];
-        for round in 0..3 {
-            for (i, (_, threads, closers)) in options.iter().enumerate() {
-                let out = c.out(&format!("o-{round}-{i}"));
-                let t = Instant::now();
-                let (r, _) = extract_by(&sz_with(*threads, *closers, true), file, FAKE_PASSWORD, &out);
-                times[i].push(t.elapsed().as_millis());
-                assert!(r.is_success(), "{r:?}");
-                fs::remove_dir_all(&out).unwrap();
-            }
-        }
-        let text: Vec<String> = options.iter().zip(times).map(|(o, t)| format!("{} {} ms", o.0, median(t))).collect();
-        println!("PERF {name}：{}", text.join("，"));
-    };
-    println!("PERF 处理器 {} 核，硬盘 {:?}", std::thread::available_parallelism().unwrap(), bu_core::disk::disk_of(&c.work));
+fn perf_parallel_zip() {
+    let c = Ctx::new("perfzip");
     for i in 0..8u64 {
         c.write(&format!("large/{i}.bin"), &random_bytes(20 << 20, i + 1).iter().map(|b| b & 0x3F).collect::<Vec<_>>());
     }
-    let large = make(&c.out("large.zip"), &[&c.out("large")], None, &["-tzip", "-mx1"]);
-    compare("zip 8 个 20 MB 文件", &[("单线程", 1, 0), ("2 线程", 2, 0), ("4 线程", 4, 0)], &large);
-    for i in 0..5000 {
-        c.write(&format!("small/d{}/f{i}.dat", i % 50), &random_bytes(4000, i + 1));
-    }
-    let small = make(&c.out("small.zip"), &[&c.out("small")], None, &["-tzip", "-mx1"]);
-    compare("zip 5000 个小文件", &[("原来", 1, 0), ("收尾 2 线程", 1, 2), ("收尾 4 线程", 1, 4), ("解压 4 线程", 4, 0), ("都开", 4, 4)], &small);
-    let seven = make(&c.out("small.7z"), &[&c.out("small")], None, &["-mx1"]);
-    compare("7z 5000 个小文件", &[("原来", 1, 0), ("收尾 2 线程", 1, 2), ("收尾 4 线程", 1, 4)], &seven);
-
-    let tar = make(&c.out("large.tar"), &[&c.out("large")], None, &["-ttar"]);
-    let gz = make(&c.out("large.tar.gz"), &[&tar], None, &["-tgzip", "-mx1"]);
-    let mut times = [Vec::new(), Vec::new()];
+    let zip = make(&c.out("large.zip"), &[&c.out("large")], None, &["-tzip", "-mx1"]);
+    let mut auto = sz();
+    auto.zip_threads = None;
+    let options = [("单线程", sz_with(1)), ("4 线程", sz_with(4)), ("自动", auto)];
+    let mut times = vec![Vec::new(); options.len()];
     for round in 0..3 {
-        for (i, list) in times.iter_mut().enumerate() {
-            let (mid, out) = (c.out(&format!("m-{round}-{i}")), c.out(&format!("t-{round}-{i}")));
+        for (i, (_, z)) in options.iter().enumerate() {
+            let out = c.out(&format!("o-{round}-{i}"));
             let t = Instant::now();
-            if i == 0 {
-                assert!(extract_by(&sz(), &gz, FAKE_PASSWORD, &mid).0.is_success());
-                assert!(extract_by(&sz(), &mid.join("large.tar"), FAKE_PASSWORD, &out).0.is_success());
-            } else {
-                let r = sz().extract_tar_stream(&gz, &out, &[], Arc::new(AtomicBool::new(false)), Arc::new(NoSink)).unwrap();
-                assert!(r.0.is_success());
-            }
-            list.push(t.elapsed().as_millis());
-            let _ = fs::remove_dir_all(&mid);
+            let (r, _) = extract_by(z, &zip, FAKE_PASSWORD, &out);
+            times[i].push(t.elapsed().as_millis());
+            assert!(r.is_success(), "{r:?}");
             fs::remove_dir_all(&out).unwrap();
         }
     }
-    let [two, one] = times.map(median);
-    println!("PERF tar.gz 160 MB：两步 {two} ms，一步 {one} ms");
+    let text: Vec<String> = options.iter().zip(times).map(|(o, mut t)| { t.sort(); format!("{} {} ms", o.0, t[1]) }).collect();
+    println!("PERF zip 8 个 20 MB 文件：{}", text.join("，"));
 }
 
 /// 处理大压缩包时，硬盘允许就同时处理小的；同一批里小的排在前面。

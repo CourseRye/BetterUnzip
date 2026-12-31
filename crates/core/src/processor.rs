@@ -114,16 +114,7 @@ fn extract_and_place(
     sink.extract_progress(0);
     let rules: Vec<String> = if s.filter_enabled { s.filter_rules.clone() } else { Vec::new() };
     let code_page = resolve_code_page(file);
-    // tar.gz 这类反正要继续解压里面的 tar，直接一步解完
-    let mut done = None;
-    if s.extract_nested && item.members.len() == 1 {
-        done = sz.extract_tar_stream(file, &temp, &rules, stop.clone(), sink.clone());
-        if done.is_none() {
-            let _ = fileops::delete_path(&temp);
-        }
-    }
-    let (extract, nested_in_temp) =
-        done.unwrap_or_else(|| sz.extract(&item.members, password, &temp, &rules, code_page, stop.clone(), sink.clone()));
+    let (extract, nested_in_temp) = sz.extract(&item.members, password, &temp, &rules, code_page, stop.clone(), sink.clone());
     if !extract.is_success() {
         let _ = fileops::delete_path(&temp);
         return Processed::only(extract);
