@@ -124,7 +124,15 @@ fn extract_and_place(
     let _ = std::fs::create_dir_all(&temp);
     sink.step("整理文件");
     let title = naming::get_title(&file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-    match layout::place(&temp, &target_dir, &title, s.layout, &nested_in_temp) {
+    // 从别的压缩包里解出来的，所在文件夹又只有它：它解压后会移走，再建同名文件夹就只剩一层空壳，所以直接放进所在文件夹。
+    // 没有回收站时压缩包会留在原处，仍然分开放
+    let merge = item.from_archive && layout::contains_only(&target_dir, &item.members) && fileops::has_recycle_bin(file);
+    let placed = if merge {
+        layout::place_in(&temp, &target_dir, s.layout, &nested_in_temp)
+    } else {
+        layout::place(&temp, &target_dir, &title, s.layout, &nested_in_temp)
+    };
+    match placed {
         Ok((main, nested)) => {
             let _ = fileops::delete_path(&temp);
             Processed { result: ArchiveResult::success(Some(password.to_string())), main: Some(main), nested }

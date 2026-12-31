@@ -422,6 +422,7 @@ impl Engine {
             }
             self.set_current(generation, Some((item.file_path.clone(), false)));
             self.emit(generation, Event::ItemStarted { index: i + 1, total, file: item.file_path.clone() });
+            item.from_archive = batch.source == TaskSource::Recursive;
             let candidates = self.build_candidates();
             let p = processor::process(&sz, &item, &candidates, &s, mode, &stop, &sink);
             self.set_current(generation, Some((item.file_path.clone(), true)));

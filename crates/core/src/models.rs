@@ -11,7 +11,7 @@ pub const APP_NAME: &str = "BetterUnzip";
 pub const FAKE_PASSWORD: &str = "FAKEPASSWORD";
 
 /// 临时解压文件夹的名称前缀，每个任务唯一。
-pub const TEMP_FOLDER_PREFIX: &str = ".OnlyUnzip-tmp-";
+pub const TEMP_FOLDER_PREFIX: &str = ".BetterUnzip-tmp-";
 
 /// 处理模式：只找密码 / 解压。界面上只有解压，只找密码供内部和测试使用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -131,6 +131,8 @@ pub struct ArchiveItem {
     pub source_recycled: bool,
     /// 附加说明，例如压缩包为什么没有移到回收站。
     pub notes: Vec<String>,
+    /// 从别的压缩包里解出来的。所在文件夹里只有它时，内容直接放进这个文件夹，不再多套一层。
+    pub from_archive: bool,
 }
 
 impl ArchiveItem {
@@ -145,6 +147,7 @@ impl ArchiveItem {
             finished_at: None,
             source_recycled: false,
             notes: Vec::new(),
+            from_archive: false,
         }
     }
 
