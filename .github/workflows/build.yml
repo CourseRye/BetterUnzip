@@ -22,6 +22,17 @@ jobs:
         shell: pwsh
         run: cargo test -p bu-core --release -- --test-threads=1 --nocapture
 
+      - name: 测速（开着杀毒实时扫描）
+        shell: pwsh
+        run: |
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusEnabled | Format-List
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          Get-MpPreference | Select-Object ExclusionPath, DisableRealtimeMonitoring | Format-List
+          foreach ($x in @((Get-MpPreference).ExclusionPath)) { if ($x) { Remove-MpPreference -ExclusionPath $x } }
+          Start-Sleep -Seconds 5
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusEnabled | Format-List
+          cargo test -p bu-core --release --test windows perf_extract_options -- --nocapture
+
       - name: 编译界面
         shell: pwsh
         run: |
